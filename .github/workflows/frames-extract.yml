@@ -10,7 +10,7 @@ on:
     # spent ends in minutes (keys drop out), a run during an overload spike retries the remaining videos later.
     - cron: "40 8 * * *"    # 12:40 Baku, after the free Gemini quota reset (12:00 Baku)
     - cron: "40 11 * * *"   # 15:40 Baku
-    - cron: "40 15 * * *"   # 19:40 Baku
+    - cron: "47 15 * * *"   # 19:47 Baku (Owner 2026-11-29)
   workflow_dispatch:
     inputs:
       ids_file:
