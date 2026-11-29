@@ -6,7 +6,11 @@ name: Выжимка видео без речи (каждый день до ко
 
 on:
   schedule:
-    - cron: "40 8 * * *"   # 08:40 UTC = 12:40 Baku, after the free Gemini quota reset (12:00 Baku)
+    # Owner 2026-11-29: GitHub delays schedules by hours, so there are several chances a day; a run after the quota is
+    # spent ends in minutes (keys drop out), a run during an overload spike retries the remaining videos later.
+    - cron: "40 8 * * *"    # 12:40 Baku, after the free Gemini quota reset (12:00 Baku)
+    - cron: "40 11 * * *"   # 15:40 Baku
+    - cron: "40 15 * * *"   # 19:40 Baku
   workflow_dispatch:
     inputs:
       ids_file:
@@ -74,9 +78,8 @@ jobs:
           GEMINI_API_KEY_8: ${{ secrets.GEMINI_API_KEY_8 }}
           GEMINI_API_KEY_9: ${{ secrets.GEMINI_API_KEY_9 }}
         run: |
+          # Owner 2026-11-29: the whole scarce Gemini quota goes to topic 1 until its chain is finished; topic 2 waits
           python3 -u programs/knowledge/frames_extract.py --ids "$IDS_FILE" --out "$OUT_DIR" --budget-min 240
-          # topic 2 after topic 1 (Owner 28.11: topic 2 runs in parallel, topic 1 keeps priority); same keys, what quota is left
-          python3 -u programs/knowledge/frames_extract.py --ids registry/knowledge/frames-extracts/models-tools.free-access.ids.txt --out registry/knowledge/frames-extracts/models-tools.free-access --topic-ru "Бесплатные и льготные способы пользоваться ИИ (Claude, ChatGPT, NotebookLM, Gemini)" --budget-min 100 || true
       - name: Записать в хранилище
         shell: bash
         if: always()
