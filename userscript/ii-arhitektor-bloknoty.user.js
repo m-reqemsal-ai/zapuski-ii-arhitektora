@@ -184,13 +184,25 @@
   // Owner 30.11: 2 sources ticked on the left, but the answer used 3. A kept note is listed with the sources and is
   // ticked by itself, so it slipped into the next question. Before every question: untick everything with the page's
   // own "select all" box (tick all, then untick all), then tick only the section folder.
+  // Owner's screenshot 30.11 16:29: three NOTES stayed ticked ("5 источников") - the "select all" box does not cover the
+  // notes listed below the sources, so every kept note slipped into the next questions. Now every ticked box of the
+  // list (folders, sources, notes) is unticked one by one and the result is checked: nothing may stay ticked.
+  const isAll = c => /Выбрать все|Select all/i.test((c.getAttribute('aria-label') || '') + ((c.closest('label,div') || {}).innerText || '').slice(0, 60));
+  const listBoxes = () => [...document.querySelectorAll('input[type=checkbox]')].filter(c => !isAll(c));
+  const folderBoxes = () => new Set([...document.querySelectorAll('mat-expansion-panel')].map(p => p.querySelector('input[type=checkbox]')).filter(Boolean));
   async function untickAll() {
-    const all = [...document.querySelectorAll('input[type=checkbox]')].find(c => /Выбрать все|Select all/i.test((c.getAttribute('aria-label') || '') + ((c.closest('label,div') || {}).innerText || '').slice(0, 60)));
-    if (!all) return false;
-    if (all.checked || all.indeterminate) { all.click(); await sleep(1500); }
-    if (all.checked) { all.click(); await sleep(1500); }
-    return !all.checked;
+    const all = [...document.querySelectorAll('input[type=checkbox]')].find(isAll);
+    if (all) { if (all.checked || all.indeterminate) { all.click(); await sleep(1500); } if (all.checked) { all.click(); await sleep(1500); } }
+    for (let k = 0; k < 5; k++) {
+      const on = listBoxes().filter(b => b.checked || b.indeterminate); if (!on.length) return true;
+      for (const b of on.reverse()) { if (b.checked || b.indeterminate) { b.click(); await sleep(700); } }
+      await sleep(1000);
+    }
+    if (listBoxes().some(b => b.checked)) throw new Error('галочки не снялись');
+    return true;
   }
+  // ticked sources and notes that are not folder boxes
+  const tickedItems = () => { const f = folderBoxes(); return listBoxes().filter(b => b.checked && !f.has(b)); };
   async function ask(label) {
     await untickAll();
     const c = labelBox(label); if (!c) throw new Error('нет папки');
@@ -360,14 +372,16 @@
     const hit = boxes.filter(b => norm(rowOf(b).textContent + ' ' + (b.getAttribute('aria-label') || '')).includes(want));
     if (hit.length === 1) {
       if (!hit[0].checked) { hit[0].click(); await sleep(2000); }
-      const on = [...document.querySelectorAll('mat-expansion-panel input[type=checkbox]')].filter(b => b.checked && !b.closest('mat-expansion-panel-header'));
-      if (on.length === 1) return { box: hit[0], how: 'один источник' };
+      const on = tickedItems();
+      if (on.length === 1 && on[0] === hit[0]) return { box: hit[0], how: 'один источник' };
     }
     if (+GM_getValue('srcDiag', 0) < 2) { GM_setValue('srcDiag', +GM_getValue('srcDiag', 0) + 1);
       try { await ghPut('registry/notebooklm/extract-debug/source-pick-' + yt + '.html', 'found ' + hit.length + ' of ' + boxes.length + '\n' + p.outerHTML.slice(0, 30000), 'Выбор источника: разбор ' + yt); } catch (_) {} }
     await untickAll();
     if (n > 4) throw new Error('источник не выбран (в папке ' + n + ' видео)');
     const c = labelBox(label); if (!c.checked) { c.click(); await sleep(2500); }
+    const on = tickedItems();
+    if (on.length !== n || on.some(b => !p.contains(b))) throw new Error('выбрано не то: ' + on.length + ' при ' + n + ' видео папки');
     return { box: c, how: 'папка ' + n };
   }
   async function askExtract(label, v, title, topicRu, onEnglish, ruMin, n) {
@@ -385,7 +399,7 @@
       if ((rt.match(/[А-Яа-яЁё]/g) || []).length < 800 || rt.length < md.length * ruMin) throw new Error('перевод короче английского: ' + rt.length + ' из ' + md.length);
       ru._en = md.length; ru._ru = rt.length; ru._sel = pk.how;
       return ru;
-    } finally { await untickAll(); }
+    } finally { try { await untickAll(); } catch (_) {} }
   }
   async function ghList(dir) {
     const key = GM_getValue('ghKey', ''); if (!key) return null;
