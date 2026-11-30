@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      2.72
+// @version      2.73
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -360,7 +360,7 @@
   const RU = 'Первой строкой выведи заголовок: «Выжимка: ' + '%T%' + '». Затем переведи свой предыдущий ответ на русский язык целиком, ничего не сокращая и не добавляя: сохрани все разделы, порядок, списки, числа, цены, названия инструментов, промпты и пометки [SIGNAL] и [MAY OUTDATE]. Заголовки разделов тоже переведи. Выведи только перевод.';
   // Owner 30.11: an extract question must see ONE source (the video itself), not the whole section folder (5 were
   // selected). The video's own box is found inside its folder by the title; checked: exactly one source box ticked.
-  // Not found: a folder of at most 4 videos may be used (rule: at most 4 per question), a bigger one is a failure.
+  // Not found: no question at all (Owner 30.11: one video per extract, without exceptions).
   const norm = t => (t || '').toLowerCase().replace(/\s+/g, ' ').trim();
   async function pickSource(label, title, n, yt) {
     const p = [...document.querySelectorAll('mat-expansion-panel')].find(p => (p.querySelector('.label-name') || {}).textContent === label);
@@ -378,11 +378,8 @@
     if (+GM_getValue('srcDiag', 0) < 2) { GM_setValue('srcDiag', +GM_getValue('srcDiag', 0) + 1);
       try { await ghPut('registry/notebooklm/extract-debug/source-pick-' + yt + '.html', 'found ' + hit.length + ' of ' + boxes.length + '\n' + p.outerHTML.slice(0, 30000), 'Выбор источника: разбор ' + yt); } catch (_) {} }
     await untickAll();
-    if (n > 4) throw new Error('источник не выбран (в папке ' + n + ' видео)');
-    const c = labelBox(label); if (!c.checked) { c.click(); await sleep(2500); }
-    const on = tickedItems();
-    if (on.length !== n || on.some(b => !p.contains(b))) throw new Error('выбрано не то: ' + on.length + ' при ' + n + ' видео папки');
-    return { box: c, how: 'папка ' + n };
+    // Owner 30.11: an extract is made from ONE video only, never from a folder - otherwise no question is asked
+    throw new Error('видео не удалось отметить одно (найдено ' + hit.length + ')');
   }
   async function askExtract(label, v, title, topicRu, onEnglish, ruMin, n) {
     await untickAll();
@@ -407,6 +404,38 @@
     if (r.status === 404) return new Set();
     if (r.status !== 200) throw new Error('GitHub ' + r.status + ' ' + dir);
     return new Set(JSON.parse(r.responseText).map(f => f.name.replace(/\.md$/, '')));
+  }
+  // Owner 30.11: everything made before 2.73 may be mixed (notes stayed ticked and went into the questions) and some
+  // notes are doubled. Once per notebook: every note made by this program (an extract: "Выжимка", SIGNAL, confirmed_on)
+  // is deleted; other notes are not touched (DEC-317). The English files were removed from the repository the same day,
+  // so every video is extracted again, one video per question. Deletion is checked by the number of notes.
+  const notesOf = async nb => { const p = await rpc('cFji9', [nb]); return Array.isArray(p && p[0]) ? p[0] : []; };
+  const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+  async function wipeOldNotes(nb, r) {
+    const done = JSON.parse(GM_getValue('wiped', '{}')); if (done[nb]) return true;
+    const first = !Object.keys(done).length;
+    let list; try { list = await notesOf(nb); } catch (e) { r.errors.push('старые заметки: не прочитаны: ' + e.message); return false; }
+    const ours = list.filter(x => /Выжимка|SIGNAL|СИГНАЛ|confirmed_on/i.test(JSON.stringify(x)));
+    let gone = 0, fail = '';
+    for (const x of ours) {
+      const id = (JSON.stringify(x).match(UUID) || [])[0]; if (!id || id === nb) { fail = 'нет номера заметки'; break; }
+      const n0 = (await notesOf(nb)).length;
+      try { await rpc('AH0mwd', [nb, null, [id]]); } catch (e) { fail = e.message; }
+      await sleep(1500);
+      if ((await notesOf(nb)).length < n0) gone++; else { fail = fail || 'число заметок не уменьшилось'; break; }
+      await sleep(1000 + Math.random() * 2000);
+    }
+    r.notes_removed = gone;
+    if (fail) {
+      r.errors.push('старые заметки: удалено ' + gone + ' из ' + ours.length + ', остановка: ' + fail);
+      try { await ghPut('registry/notebooklm/extract-debug/notes-wipe-' + nb.slice(0, 8) + '.json', JSON.stringify({ version: VER, gone, total: ours.length, fail, sample: JSON.stringify(ours[gone] || ours[0]).slice(0, 3000) }, null, 1), 'Заметки: разбор удаления'); } catch (_) {}
+      return false;
+    }
+    done[nb] = VER; GM_setValue('wiped', JSON.stringify(done));
+    // the progress marks of the old extracts are no longer valid
+    if (first) { GM_setValue('notesDone', '{}'); GM_setValue('noteMissing', '{}'); GM_setValue('xFails2', '{}'); }
+    L('блокнот ' + r.n + ': старых заметок удалено ' + gone);
+    return true;
   }
   // budget: a bounded number of extracts per run and per Baku day; the rest waits for the next check (30 minutes)
   const X_PER_RUN = 25, X_PER_DAY = 150;   // two questions per video (English + Russian)
@@ -434,6 +463,7 @@
     if (!todo.length) return;
     if (GM_getValue('xHalt', '') === VER) { r.errors.push('выжимка: остановлена после сбоев подряд, ждёт новую версию'); return; }
     await openNotebook(nb); L('блокнот ' + r.n + ': выжимки, осталось ' + todo.length);
+    if (!(await wipeOldNotes(nb, r))) return;   // new notes never go on top of mixed ones
     let inRow = 0;
     for (const { s, v } of todo) {
       if (STOP || rep.x_done >= X_PER_RUN || day.n >= X_PER_DAY) { rep.x_more = true; break; }
