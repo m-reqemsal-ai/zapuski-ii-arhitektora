@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      2.75
+// @version      2.77
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -66,7 +66,8 @@
   };
   document.body.appendChild(box);
   const show = () => { box.querySelector('#iiaLog').textContent = LOG.slice(-25).join('\n'); };
-  const L = m => { LOG.push(new Date().toTimeString().slice(0, 5) + ' ' + m); show(); console.log('[iia]', m); };
+  let LAST = Date.now();   // last sign of life of a run in THIS tab
+  const L = m => { if (RUNNING) { LAST = Date.now(); GM_setValue('prog', LAST); } LOG.push(new Date().toTimeString().slice(0, 5) + ' ' + m); show(); console.log('[iia]', m); };
   box.querySelector('#iiaRun').onclick = () => run('кнопка');
   box.querySelector('#iiaStop').onclick = () => { STOP = true; L('остановка…'); };
   GM_registerMenuCommand('Указать ключ GitHub', () => {
@@ -383,7 +384,7 @@
   }
   async function askExtract(label, v, title, topicRu, onEnglish, ruMin, n) {
     await untickAll();
-    const pk = await pickSource(label, title, n || 99, v.yt);
+    const pk = await pickSource(label, title, n || 99, v.yt); v._sel = pk.how;
     try {
       await clearChat();
       const en = await sendAndWait(XTPL(v, title, topicRu));
@@ -445,7 +446,7 @@
     for (const x of ours) {
       const id = (JSON.stringify(x).match(UUID) || [])[0]; if (!id || id === nb) { fail = 'нет номера заметки'; break; }
       const how = await delNote(nb, id, x);
-      if (how) { gone++; r.notes_wipe_how = how; } else { fail = 'число заметок не уменьшилось'; break; }
+      if (how) { gone++; r.notes_wipe_how = how; L('удалена старая заметка ' + gone + ' из ' + ours.length); } else { fail = 'число заметок не уменьшилось'; break; }
       await sleep(1000 + Math.random() * 2000);
     }
     r.notes_removed = gone;
@@ -494,7 +495,7 @@
       try {
         const lm = await askExtract(s.label, v, title, tp.topic_ru || tp.topic, async md => {
           const bad = checkExtract(md, v); if (bad) throw new Error(bad);
-          const ok = await ghPut(tp.knowledge + '/' + v.yt + '.md', md, 'Выжимка видео ' + v.yt + ' (программа в браузере)');
+          const ok = await ghPut(tp.knowledge + '/' + v.yt + '.md', md, 'Выжимка видео ' + v.yt + ' (программа в браузере, ' + VER + ', выбрано: ' + (v._sel || '?') + ')');
           if (!ok) throw new Error('не записалась в хранилище');
         }, tp.ru_min_ratio || 0.9, s.videos.length);
         const sn = await saveNote(lm, v.yt);
@@ -533,12 +534,14 @@
     const ME = Math.random().toString(36).slice(2), lk = JSON.parse(GM_getValue('lock', '{}'));
     // Owner 30.11: waiting 11 minutes after a page reload is too long. The running tab renews its mark every 20 s and
     // removes it when the page closes, so a mark older than 60 s belongs to a closed page.
-    if (lk.id && Date.now() - lk.t < 60000) { L('уже работает в другой вкладке — повтор через 70 секунд'); setTimeout(tick, 70000); return; }
+    // 30.11: a run in another tab hung for an hour while its mark was still renewed: a mark counts only while that run
+    // shows signs of life (any log line of a run) in the last 20 minutes
+    if (lk.id && Date.now() - lk.t < 60000 && Date.now() - +GM_getValue('prog', 0) < 20 * 60000) { L('уже работает в другой вкладке — повтор через 70 секунд'); setTimeout(tick, 70000); return; }
     GM_setValue('lock', JSON.stringify({ id: ME, t: Date.now() })); await sleep(3000);
     if (JSON.parse(GM_getValue('lock', '{}')).id !== ME) { L('уже работает в другой вкладке'); return; }
     const beat = setInterval(() => GM_setValue('lock', JSON.stringify({ id: ME, t: Date.now() })), 20000);
     unsafeWindow.addEventListener('pagehide', () => { if (JSON.parse(GM_getValue('lock', '{}')).id === ME) GM_setValue('lock', '{}'); });
-    RUNNING = true; STOP = false; LOG = [];
+    RUNNING = true; STOP = false; LOG = []; LAST = Date.now(); GM_setValue('prog', LAST);
     const rep = { date: today(), started: new Date().toISOString(), why, version: VER, topics: [], x_done: 0 };
     try {
       L('Начало (' + why + '), версия ' + VER);
@@ -634,6 +637,8 @@
   setInterval(tick, 30 * 60000);
   // Chrome slows timers in tabs left alone for long (28.11: no run for 40 min after the bundles changed);
   // an idle page reloads itself every 3 hours, which also loads a newer version of this program
+  // a run silent for 20 minutes is hung: the page reloads itself (the next run starts from where the work stopped)
+  setInterval(() => { if (RUNNING && Date.now() - LAST > 20 * 60000) { console.log('[iia] прогон завис — перезагрузка'); GM_setValue('lock', '{}'); location.reload(); } }, 60000);
   const born = Date.now();
   setInterval(() => { if (!RUNNING && Date.now() - born > 3 * 3600e3) location.reload(); }, 10 * 60000);
 })();
