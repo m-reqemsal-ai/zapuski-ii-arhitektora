@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      2.79
+// @version      2.80
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -364,8 +364,10 @@
   // Not found: no question at all (Owner 30.11: one video per extract, without exceptions).
   const norm = t => (t || '').toLowerCase().replace(/\s+/g, ' ').trim();
   async function pickSource(label, title, n, yt) {
-    const p = [...document.querySelectorAll('mat-expansion-panel')].find(p => (p.querySelector('.label-name') || {}).textContent === label);
-    if (!p) throw new Error('нет папки');
+    const find = () => [...document.querySelectorAll('mat-expansion-panel')].find(q => (q.querySelector('.label-name') || {}).textContent === label);
+    let p = find();
+    for (let i = 0; i < 3 && !p; i++) { await backToChat(); await sleep(3000); p = find(); }
+    if (!p) throw new Error('страница: нет папки');
     if (!p.classList.contains('mat-expanded')) { const h = p.querySelector('mat-expansion-panel-header'); if (h) { h.click(); await sleep(1500); } }
     const want = norm(title.split(' · ')[0]).slice(0, 40);
     const boxes = [...p.querySelectorAll('input[type=checkbox]')].slice(1);   // the first box is the folder's own
@@ -422,20 +424,20 @@
       try { await rpc(cmd, args); } catch (_) { continue; }
       if (await less()) return cmd + ' ' + JSON.stringify(args).replace(UUID, 'nb').replace(id, 'id').slice(0, 40);
     }
+    // the page way, checked by hand 30.11 19:00: a note is a row div.single-source-container outside the folders; its
+    // title is the aria-label of its first button; "Ещё" -> "Удалить заметку" -> dialog "Удалить"
     const inner = Array.isArray(x[1]) ? x[1] : [];
-    const title = inner.filter(v => typeof v === 'string' && v !== id && v.length < 120 && !/\n/.test(v)).pop() || '';
-    if (!title) return '';
-    const row = [...document.querySelectorAll('span,div,button,a')].find(e => !e.closest('mat-expansion-panel') && !e.children.length && e.textContent.trim() === title);
-    if (!row) return '';
-    row.click(); await sleep(2500);
-    const near = b => { let e = b; for (let i = 0; i < 8 && e; i++, e = e.parentElement) if (e.textContent.includes(title)) return true; return false; };
-    const bin = btn(b => /(^|\s)delete(\s|$)/.test(b.innerText) && near(b));
-    if (!bin) { await backToChat(); return ''; }
-    bin.click();
-    for (let i = 0; i < 10; i++) { await sleep(700); const d = document.querySelector('mat-dialog-container'); const ok = d && [...d.querySelectorAll('button')].find(b => /^\s*Удалить\s*$/.test(b.innerText)); if (ok) { ok.click(); break; } }
-    const res = (await less()) ? 'страница: корзина в заметке' : '';
+    const names = inner.filter(v => typeof v === 'string' && v !== id && v.length < 160 && !/\n/.test(v));
     await backToChat();
-    return res;
+    const row = [...document.querySelectorAll('div.single-source-container')].find(d => !d.closest('mat-expansion-panel') && [...d.querySelectorAll('button')].some(b => names.includes(b.getAttribute('aria-label') || '')));
+    if (!row) return '';
+    const more = [...row.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === 'Ещё'); if (!more) return '';
+    more.click(); await sleep(1200);
+    const mi = [...document.querySelectorAll('[role=menuitem],.mat-mdc-menu-item')].find(e => /Удалить заметку/.test(e.innerText));
+    if (!mi) { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return ''; }
+    mi.click();
+    for (let i = 0; i < 10; i++) { await sleep(700); const d = document.querySelector('mat-dialog-container'); const ok = d && [...d.querySelectorAll('button')].find(b => /^\s*Удалить\s*$/.test(b.innerText)); if (ok) { ok.click(); break; } }
+    return (await less()) ? 'страница: Ещё → Удалить заметку' : '';
   }
   async function wipeOldNotes(nb, r) {
     const done = JSON.parse(GM_getValue('wiped', '{}')); if (done[nb]) return true;
@@ -508,7 +510,7 @@
       } catch (e) {
         // Owner 2026-11-30: the internet went off and on. A lost connection is not the video's fault: no failed try is
         // counted, the run stops and the next check (30 minutes) continues from the same video.
-        if (!navigator.onLine || /сеть|время|GitHub|нет ответа|не записалась|ответ не дождалась/.test(e.message)) {
+        if (!navigator.onLine || /сеть|время|GitHub|нет ответа|не записалась|ответ не дождалась|страница:/.test(e.message)) {
           r.errors.push(v.yt + ': связь: ' + e.message); rep.x_more = true; await backToChat(); break;
         }
         fails[v.yt] = (fails[v.yt] || 0) + 1; GM_setValue('xFails2', JSON.stringify(fails));
