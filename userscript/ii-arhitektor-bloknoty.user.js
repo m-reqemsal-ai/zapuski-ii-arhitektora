@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      2.73
+// @version      2.75
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -411,6 +411,31 @@
   // so every video is extracted again, one video per question. Deletion is checked by the number of notes.
   const notesOf = async nb => { const p = await rpc('cFji9', [nb]); return Array.isArray(p && p[0]) ? p[0] : []; };
   const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+  // 2.73 found: the command AH0mwd with [nb, null, [id]] deletes nothing. Now several command forms are tried, then the
+  // page itself: open the note from the list (its title), press the bin in the note view, confirm. Each try is checked
+  // by the number of notes; the way that worked goes to the report (notes_wipe_how).
+  async function delNote(nb, id, x) {
+    const n0 = (await notesOf(nb)).length;
+    const less = async () => { for (let i = 0; i < 4; i++) { await sleep(1500); if ((await notesOf(nb)).length < n0) return true; } return false; };
+    for (const [cmd, args] of [['AH0mwd', [nb, null, [id]]], ['AH0mwd', [nb, null, [id], [2]]], ['AH0mwd', [CTX, nb, [id]]], ['AH0mwd', [nb, [id]]]]) {
+      try { await rpc(cmd, args); } catch (_) { continue; }
+      if (await less()) return cmd + ' ' + JSON.stringify(args).replace(UUID, 'nb').replace(id, 'id').slice(0, 40);
+    }
+    const inner = Array.isArray(x[1]) ? x[1] : [];
+    const title = inner.filter(v => typeof v === 'string' && v !== id && v.length < 120 && !/\n/.test(v)).pop() || '';
+    if (!title) return '';
+    const row = [...document.querySelectorAll('span,div,button,a')].find(e => !e.closest('mat-expansion-panel') && !e.children.length && e.textContent.trim() === title);
+    if (!row) return '';
+    row.click(); await sleep(2500);
+    const near = b => { let e = b; for (let i = 0; i < 8 && e; i++, e = e.parentElement) if (e.textContent.includes(title)) return true; return false; };
+    const bin = btn(b => /(^|\s)delete(\s|$)/.test(b.innerText) && near(b));
+    if (!bin) { await backToChat(); return ''; }
+    bin.click();
+    for (let i = 0; i < 10; i++) { await sleep(700); const d = document.querySelector('mat-dialog-container'); const ok = d && [...d.querySelectorAll('button')].find(b => /^\s*Удалить\s*$/.test(b.innerText)); if (ok) { ok.click(); break; } }
+    const res = (await less()) ? 'страница: корзина в заметке' : '';
+    await backToChat();
+    return res;
+  }
   async function wipeOldNotes(nb, r) {
     const done = JSON.parse(GM_getValue('wiped', '{}')); if (done[nb]) return true;
     const first = !Object.keys(done).length;
@@ -419,10 +444,8 @@
     let gone = 0, fail = '';
     for (const x of ours) {
       const id = (JSON.stringify(x).match(UUID) || [])[0]; if (!id || id === nb) { fail = 'нет номера заметки'; break; }
-      const n0 = (await notesOf(nb)).length;
-      try { await rpc('AH0mwd', [nb, null, [id]]); } catch (e) { fail = e.message; }
-      await sleep(1500);
-      if ((await notesOf(nb)).length < n0) gone++; else { fail = fail || 'число заметок не уменьшилось'; break; }
+      const how = await delNote(nb, id, x);
+      if (how) { gone++; r.notes_wipe_how = how; } else { fail = 'число заметок не уменьшилось'; break; }
       await sleep(1000 + Math.random() * 2000);
     }
     r.notes_removed = gone;
