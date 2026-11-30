@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      2.71
+// @version      2.72
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -346,10 +346,33 @@
   // 30.11 (screenshot): the note is kept, but its name is made up by Google ("Доход на ИИ"); the first line asks for the
   // video's own title so that the note can be found by it
   const RU = 'Первой строкой выведи заголовок: «Выжимка: ' + '%T%' + '». Затем переведи свой предыдущий ответ на русский язык целиком, ничего не сокращая и не добавляя: сохрани все разделы, порядок, списки, числа, цены, названия инструментов, промпты и пометки [SIGNAL] и [MAY OUTDATE]. Заголовки разделов тоже переведи. Выведи только перевод.';
-  async function askExtract(label, v, title, topicRu, onEnglish, ruMin) {
+  // Owner 30.11: an extract question must see ONE source (the video itself), not the whole section folder (5 were
+  // selected). The video's own box is found inside its folder by the title; checked: exactly one source box ticked.
+  // Not found: a folder of at most 4 videos may be used (rule: at most 4 per question), a bigger one is a failure.
+  const norm = t => (t || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  async function pickSource(label, title, n, yt) {
+    const p = [...document.querySelectorAll('mat-expansion-panel')].find(p => (p.querySelector('.label-name') || {}).textContent === label);
+    if (!p) throw new Error('нет папки');
+    if (!p.classList.contains('mat-expanded')) { const h = p.querySelector('mat-expansion-panel-header'); if (h) { h.click(); await sleep(1500); } }
+    const want = norm(title.split(' · ')[0]).slice(0, 40);
+    const boxes = [...p.querySelectorAll('input[type=checkbox]')].slice(1);   // the first box is the folder's own
+    const rowOf = b => { let e = b; while (e.parentElement && e.parentElement !== p && e.parentElement.querySelectorAll('input[type=checkbox]').length === 1) e = e.parentElement; return e; };
+    const hit = boxes.filter(b => norm(rowOf(b).textContent + ' ' + (b.getAttribute('aria-label') || '')).includes(want));
+    if (hit.length === 1) {
+      if (!hit[0].checked) { hit[0].click(); await sleep(2000); }
+      const on = [...document.querySelectorAll('mat-expansion-panel input[type=checkbox]')].filter(b => b.checked && !b.closest('mat-expansion-panel-header'));
+      if (on.length === 1) return { box: hit[0], how: 'один источник' };
+    }
+    if (+GM_getValue('srcDiag', 0) < 2) { GM_setValue('srcDiag', +GM_getValue('srcDiag', 0) + 1);
+      try { await ghPut('registry/notebooklm/extract-debug/source-pick-' + yt + '.html', 'found ' + hit.length + ' of ' + boxes.length + '\n' + p.outerHTML.slice(0, 30000), 'Выбор источника: разбор ' + yt); } catch (_) {} }
     await untickAll();
-    const c = labelBox(label); if (!c) throw new Error('нет папки');
-    if (!c.checked) { c.click(); await sleep(2500); }
+    if (n > 4) throw new Error('источник не выбран (в папке ' + n + ' видео)');
+    const c = labelBox(label); if (!c.checked) { c.click(); await sleep(2500); }
+    return { box: c, how: 'папка ' + n };
+  }
+  async function askExtract(label, v, title, topicRu, onEnglish, ruMin, n) {
+    await untickAll();
+    const pk = await pickSource(label, title, n || 99, v.yt);
     try {
       await clearChat();
       const en = await sendAndWait(XTPL(v, title, topicRu));
@@ -360,9 +383,9 @@
       const rt = ru.innerText.replace(/Сохранить в заметке/g, '');
       // Owner 30.11: a Russian translation is never shorter than the English text (measured); the share is set in the manifest
       if ((rt.match(/[А-Яа-яЁё]/g) || []).length < 800 || rt.length < md.length * ruMin) throw new Error('перевод короче английского: ' + rt.length + ' из ' + md.length);
-      ru._en = md.length; ru._ru = rt.length;
+      ru._en = md.length; ru._ru = rt.length; ru._sel = pk.how;
       return ru;
-    } finally { const c2 = labelBox(label); if (c2 && c2.checked) { c2.click(); await sleep(1500); } }
+    } finally { await untickAll(); }
   }
   async function ghList(dir) {
     const key = GM_getValue('ghKey', ''); if (!key) return null;
@@ -406,11 +429,11 @@
           const bad = checkExtract(md, v); if (bad) throw new Error(bad);
           const ok = await ghPut(tp.knowledge + '/' + v.yt + '.md', md, 'Выжимка видео ' + v.yt + ' (программа в браузере)');
           if (!ok) throw new Error('не записалась в хранилище');
-        }, tp.ru_min_ratio || 0.9);
+        }, tp.ru_min_ratio || 0.9, s.videos.length);
         const sn = await saveNote(lm, v.yt);
         r.extracted.push(v.yt);
         if (!sn.ok) throw new Error('заметка не сохранилась (' + sn.how + ')');   // counted as a failure: 2 in a row stop the extracts
-        (r.notes = r.notes || []).push({ yt: v.yt, en: lm._en, ru: lm._ru, note: sn.how });
+        (r.notes = r.notes || []).push({ yt: v.yt, en: lm._en, ru: lm._ru, note: sn.how, sel: lm._sel });
         const nm = JSON.parse(GM_getValue('noteMissing', '{}')); delete nm[v.yt]; GM_setValue('noteMissing', JSON.stringify(nm));
         const nd = JSON.parse(GM_getValue('notesDone', '{}')); nd[v.yt] = 1; GM_setValue('notesDone', JSON.stringify(nd));
         rep.x_done++; day.n++; GM_setValue('xDay', JSON.stringify(day)); inRow = 0;
