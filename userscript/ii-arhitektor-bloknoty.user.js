@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      2.70
-// @description  Загрузчик: сам берёт программу блокнотов из закрытого хранилища при каждом открытии страницы и сам перезапускает её через минуту после выхода новой версии (если прогон не идёт). Обновлять вручную больше не нужно.
+// @version      2.71
+// @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_openInTab
 // @grant        unsafeWindow
 // @connect      github.com
 // @connect      raw.githubusercontent.com
@@ -17,56 +18,532 @@
 // @updateURL    https://raw.githubusercontent.com/m-reqemsal-ai/zapuski-ii-arhitektora/main/userscript/ii-arhitektor-bloknoty.user.js
 // @downloadURL  https://raw.githubusercontent.com/m-reqemsal-ai/zapuski-ii-arhitektora/main/userscript/ii-arhitektor-bloknoty.user.js
 // ==/UserScript==
-// Loader (Owner 30.11: updates must apply by themselves, without waiting). It keeps the name and namespace of the old
-// program, so the browser keeps its stored data (GitHub key, progress). The program itself lives in the PRIVATE
-// repository and is read with the stored GitHub key; the last good copy is kept in the browser in case GitHub is down.
-// No key or password is in this file.
-(async function () {
+// Owner's permission 2026-11-25 (DEC-333): the program calls the page's own internal commands.
+// Data comes from the private repository: with a GitHub key (menu "Указать ключ GitHub") through api.github.com,
+// otherwise through github.com with the signed-in browser session. Results go to
+// registry/notebooklm/userscript-results/<date>-<time>.json (only with a key that may write).
+// 30.11: this ONE file lives in the PUBLIC repository (no key or password inside: the GitHub key is kept in the
+// browser). A loader that ran the program from the private repository was refused by the page (Google forbids running
+// fetched text: trusted types and no 'unsafe-eval'), so the program is installed directly. A new version is noticed
+// within two minutes: the program opens the install tab by itself, the Owner presses "Обновить" once.
+(function () {
   'use strict';
-  const REPO = 'm-reqemsal-ai/ii-arhitektor', PATH = 'programs/userscript/ii-arhitektor-bloknoty.user.js';
-  const API = `https://api.github.com/repos/${REPO}/contents/${PATH}?ref=main`;
-  const req = o => new Promise(r => GM_xmlhttpRequest(Object.assign({ timeout: 60000, onload: r, onerror: () => r({ status: 0 }), ontimeout: () => r({ status: 0 }) }, o)));
-  const key = () => GM_getValue('ghKey', '');
-  const b64 = t => decodeURIComponent(escape(atob(t.replace(/\s/g, ''))));
-  async function latest() {   // {sha, code} or null; 304 (unchanged) costs nothing
-    if (!key()) return null;
-    const h = { Authorization: 'Bearer ' + key(), Accept: 'application/vnd.github+json' };
-    const et = GM_getValue('mainEtag', ''); if (et) h['If-None-Match'] = et;
-    const r = await req({ method: 'GET', url: API, headers: h });
-    if (r.status === 304) return { sha: GM_getValue('mainSha', ''), code: null };
-    if (r.status !== 200) return null;
-    const j = JSON.parse(r.responseText);
-    const m = /etag:\s*(.+)/i.exec(r.responseHeaders || ''); GM_setValue('mainEtag', m ? m[1].trim() : '');
-    return { sha: j.sha, code: b64(j.content) };
+  const VER = (typeof MAIN_VERSION !== 'undefined' && MAIN_VERSION) || GM_info.script.version;
+  // the AI account is authuser=3 (profile Seyyid); the page may open as /u/3/... or as /?authuser=3 (Owner, 29.11)
+  if (!/^\/u\/3(\/|$)/.test(location.pathname) && new URLSearchParams(location.search).get('authuser') !== '3') return;
+  const REPO = 'm-reqemsal-ai/ii-arhitektor', MANIFEST = 'registry/notebooklm/userscript-manifest.json';
+  const CTX = [2, null, [1], [1, null, null, null, null, null, null, null, null, null, [1, 3]]];
+  const W = () => unsafeWindow.WIZ_global_data;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const human = () => sleep(1500 + Math.random() * 2500);
+  const today = () => new Date(Date.now() + 4 * 3600e3).toISOString().slice(0, 10);   // Baku date
+  let LOG = [], RUNNING = false, STOP = false;
+
+  // ---------- panel ----------
+  // Owner 2026-11-30: the panel was hard to read (pale text on white) and in the way. Dark panel, large bright text,
+  // can be dragged by its title at any time and folded; the last place is remembered. Owner: blue is forbidden, green is wanted.
+  const box = document.createElement('div');
+  const pos = JSON.parse(GM_getValue('panelPos', '{"left":12,"top":80}'));
+  box.style.cssText = 'position:fixed;z-index:99999;background:#16241b;color:#f5f5f4;border:2px solid #22c55e;border-radius:10px;padding:8px 10px;width:360px;font:14px/1.45 Arial,sans-serif;box-shadow:0 4px 14px #0006';
+  box.style.left = pos.left + 'px'; box.style.top = pos.top + 'px';
+  // the page requires TrustedHTML: build the panel from elements, never innerHTML (1.1 stopped here)
+  const el = (tag, props) => Object.assign(document.createElement(tag), props || {});
+  const bs = 'background:#22c55e;color:#052e16;border:0;border-radius:6px;padding:4px 10px;font:bold 13px Arial,sans-serif;cursor:pointer;margin-left:6px';
+  const head = el('div'); head.style.cssText = 'display:flex;align-items:center;cursor:move;user-select:none';
+  const ttl = el('b', { textContent: 'ИИ-архитектор' }); ttl.style.cssText = 'flex:1;color:#86efac;font-size:15px';
+  const bRun = el('button', { id: 'iiaRun', textContent: 'Обновить блокноты' }), bStop = el('button', { id: 'iiaStop', textContent: 'Стоп' }), bFold = el('button', { textContent: '–' });
+  [bRun, bStop, bFold].forEach(b => { b.style.cssText = bs; }); bStop.style.background = '#fca5a5';
+  head.append(ttl, bRun, bStop, bFold); box.append(head);
+  const logEl = el('div', { id: 'iiaLog' }); logEl.style.cssText = 'max-height:220px;overflow:auto;margin-top:8px;white-space:pre-wrap;color:#f5f5f4;background:#0c1810;border-radius:6px;padding:6px'; box.append(logEl);
+  const fold = f => { logEl.style.display = f ? 'none' : 'block'; bFold.textContent = f ? '+' : '–'; GM_setValue('panelFold', f ? 1 : 0); };
+  fold(!!GM_getValue('panelFold', 0)); bFold.onclick = () => fold(logEl.style.display !== 'none');
+  head.onmousedown = e => {
+    if (e.target.tagName === 'BUTTON') return;
+    const dx = e.clientX - box.offsetLeft, dy = e.clientY - box.offsetTop;
+    const mv = m => { box.style.left = Math.max(0, m.clientX - dx) + 'px'; box.style.top = Math.max(0, m.clientY - dy) + 'px'; };
+    const up = () => { document.removeEventListener('mousemove', mv); document.removeEventListener('mouseup', up); GM_setValue('panelPos', JSON.stringify({ left: box.offsetLeft, top: box.offsetTop })); };
+    document.addEventListener('mousemove', mv); document.addEventListener('mouseup', up);
+  };
+  document.body.appendChild(box);
+  const show = () => { box.querySelector('#iiaLog').textContent = LOG.slice(-25).join('\n'); };
+  const L = m => { LOG.push(new Date().toTimeString().slice(0, 5) + ' ' + m); show(); console.log('[iia]', m); };
+  box.querySelector('#iiaRun').onclick = () => run('кнопка');
+  box.querySelector('#iiaStop').onclick = () => { STOP = true; L('остановка…'); };
+  GM_registerMenuCommand('Указать ключ GitHub', () => {
+    const k = prompt('Ключ GitHub (fine-grained, хранилище ii-arhitektor, Contents: read and write). Пусто — убрать ключ.', '');
+    if (k !== null) { GM_setValue('ghKey', k.trim()); alert(k.trim() ? 'Ключ сохранён.' : 'Ключ убран.'); }
+  });
+  GM_registerMenuCommand('Обновить блокноты сейчас', () => run('меню'));
+
+  // ---------- GitHub ----------
+  function req(o) {
+    return new Promise((res, rej) => GM_xmlhttpRequest(Object.assign({ timeout: 60000, onload: r => res(r), onerror: e => rej(new Error('сеть')), ontimeout: () => rej(new Error('время')) }, o)));
   }
-  if (!key()) GM_registerMenuCommand('Указать ключ GitHub', () => { const k = prompt('Ключ GitHub'); if (k) { GM_setValue('ghKey', k.trim()); location.reload(); } });
-  let got = null; try { got = await latest(); } catch (_) {}
-  if (got && got.code) { GM_setValue('mainCode', got.code); GM_setValue('mainSha', got.sha); }
-  const code = GM_getValue('mainCode', ''), mySha = GM_getValue('mainSha', '');
-  if (!code) { console.warn('[ИИ-архитектор] программа не получена: нет ключа GitHub или нет связи'); return; }
-  const MAIN_VERSION = (/@version\s+(\S+)/.exec(code) || [])[1] || '';
-  // 30.11: the notebook page demands "trusted types": plain text may not be run (loader 2.62 was refused). The text is
-  // first wrapped by a policy of our own; several policy names are tried, the first one the page allows is used.
-  let TT = null;
-  for (const tt of [window.trustedTypes, unsafeWindow.trustedTypes]) {
-    if (!tt || TT) continue;
-    for (const nm of ['iiArhitektor', 'iiArhitektor' + Date.now(), 'default', 'goog#html']) { try { TT = tt.createPolicy(nm, { createScript: s => s }); break; } catch (_) {} }
+  async function gh(path) {
+    const key = GM_getValue('ghKey', '');
+    const r = key
+      ? await req({ method: 'GET', url: `https://api.github.com/repos/${REPO}/contents/${encodeURI(path)}?ref=main`, headers: { Authorization: 'Bearer ' + key, Accept: 'application/vnd.github.raw' } })
+      : await req({ method: 'GET', url: `https://github.com/${REPO}/raw/main/${encodeURI(path)}` });
+    if (r.status !== 200) throw new Error('GitHub ' + r.status + ' ' + path);
+    return r.responseText;
   }
-  try { eval(TT ? TT.createScript(code) : code); }   // direct eval: the program sees GM_* and MAIN_VERSION
-  catch (e) {
-    console.error('[ИИ-архитектор] программа не запустилась', e);
-    try { await req({ method: 'PUT', url: `https://api.github.com/repos/${REPO}/contents/registry/notebooklm/loader-error-${Date.now()}.json`, headers: { Authorization: 'Bearer ' + key(), Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
-      data: JSON.stringify({ message: 'Загрузчик: программа не запустилась', branch: 'main', content: btoa(unescape(encodeURIComponent(JSON.stringify({ at: new Date().toISOString(), version: MAIN_VERSION, error: String(e && e.message || e), policy: !!TT }, null, 1)))) }) }); } catch (_) {}
-    return;
+  async function ghPut(path, text, msg) {
+    const key = GM_getValue('ghKey', ''); if (!key) return false;
+    const b64 = btoa(unescape(encodeURIComponent(text)));
+    let sha;   // an existing file (a redo) is replaced: GitHub needs its current version id
+    const g = await req({ method: 'GET', url: `https://api.github.com/repos/${REPO}/contents/${encodeURI(path)}?ref=main`, headers: { Authorization: 'Bearer ' + key, Accept: 'application/vnd.github+json' } });
+    if (g.status === 200) sha = JSON.parse(g.responseText).sha;
+    const r = await req({ method: 'PUT', url: `https://api.github.com/repos/${REPO}/contents/${encodeURI(path)}`, headers: { Authorization: 'Bearer ' + key, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' }, data: JSON.stringify(Object.assign({ message: msg, content: b64, branch: 'main' }, sha ? { sha } : {})) });
+    return r.status === 201 || r.status === 200;
   }
-  // every minute: a new version in the repository -> reload the page as soon as no run is going (the lock of a running
-  // tab is renewed every 20 s); the program then starts a run at once because its version changed
+
+  // ---------- notebook page commands ----------
+  async function rpc(id, args) {
+    const w = W(); if (!w) throw new Error('страница не готова');
+    // 28.11: Google answers 400 when the command comes from the notebook list page; send it as from the notebook page
+    const nbId = (JSON.stringify(args).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/) || [])[0];
+    const sp = location.pathname.includes('/notebook/') || !nbId ? location.pathname : '/u/3/notebook/' + nbId;
+    const u = '/u/3/_/LabsTailwindUi/data/batchexecute?rpcids=' + id + '&source-path=' + encodeURIComponent(sp) + '&bl=' + encodeURIComponent(w.cfb2h) + '&f.sid=' + w.FdrFJe + '&hl=ru&authuser=3&_reqid=' + (Math.floor(Math.random() * 900000) + 100000) + '&rt=c';
+    const body = 'f.req=' + encodeURIComponent(JSON.stringify([[[id, JSON.stringify(args), null, 'generic']]])) + '&at=' + encodeURIComponent(w.SNlM0e) + '&';
+    for (let t = 1; t <= 3; t++) {
+      try {
+        const x = await (await fetch(u, { method: 'POST', credentials: 'include', headers: { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' }, body })).text();
+        const line = x.split('\n').find(l => l.startsWith('[["wrb.fr"')); if (!line) throw new Error('нет ответа');
+        const a = JSON.parse(line)[0]; if (a[2] == null) throw new Error('ошибка ' + JSON.stringify(a[5]));
+        return JSON.parse(a[2]);
+      } catch (e) { if (t === 3) throw e; await sleep(5000 * t); }
+    }
+  }
+  const ytOf = s => (JSON.stringify(s[2]).match(/watch\?v=([\w-]{11})/) || [])[1] || ((s[1] || '').match(/watch\?v=([\w-]{11})/) || [])[1];
+  async function sources(nb) { const p = await rpc('rLM1Ne', [nb, null, [2], null, 0]); return ((p && p[0] && p[0][1]) || []).map(s => ({ sid: s[0][0], yt: ytOf(s), st: (s[3] || [])[1], title: typeof s[1] === 'string' ? s[1] : '' })); }
+  async function labels(nb) { const p = await rpc('I3xc3c', [CTX, nb]); return ((p && p[0]) || []).map(l => ({ name: l[0], sids: (l[1] || []).map(x => x[0]), id: l[2] })); }
+  const unselect = nb => rpc('LQhfEb', [CTX, nb, [null, [null, null, null, [[[1, 2], [2, 2]]]]], [['notebook_lm_state.selection_state']]]);
+
+  // put missing videos and ready texts into the notebook, then into their folders
+  async function fill(B, nb, rep) {
+    let have = await sources(nb); const haveYt = new Set(have.map(s => s.yt).filter(Boolean));
+    const all = B.sections.flatMap(s => s.videos);
+    // the bundle is the truth: a video dropped from the registry (a repeat, a refused video) leaves the notebook too
+    const inBundle = new Set(all.map(v => v.yt)), extra = have.filter(s => s.yt && !inBundle.has(s.yt));
+    if (extra.length) { await rpc('tGMBJ', [extra.map(s => [s.sid]), CTX]); rep.removed = (rep.removed || 0) + extra.length; await human(); }
+    const yt = all.filter(v => v.kind === 'yt' && !haveYt.has(v.yt));
+    for (let i = 0; i < yt.length && !STOP; i += 20) {
+      await rpc('izAoDd', [yt.slice(i, i + 20).map(v => [null, null, null, null, null, null, null, ['https://www.youtube.com/watch?v=' + v.yt], null, null, 1]), nb, CTX]); await human();
+    }
+    // Owner 2026-11-29: a text rewritten by a stronger model replaces the old one (first sight = what is in the notebook now)
+    const rec = JSON.parse(GM_getValue('txtVer', '{}')), rep2 = JSON.parse(GM_getValue('txtReplaced', '{}'));
+    const stale = all.filter(v => v.kind === 'text' && v.ready && haveYt.has(v.yt) && (rec[v.yt] === undefined ? ((rec[v.yt] = v.ver || ''), false) : rec[v.yt] !== (v.ver || '')));
+    GM_setValue('txtVer', JSON.stringify(rec));
+    if (stale.length) {
+      const st = new Set(stale.map(v => v.yt));
+      await rpc('tGMBJ', [have.filter(s => st.has(s.yt)).map(s => [s.sid]), CTX]); await human();
+      stale.forEach(v => { haveYt.delete(v.yt); rep2[v.yt] = (rep2[v.yt] || 0) + 1; }); GM_setValue('txtReplaced', JSON.stringify(rep2));
+      rep.replaced = (rep.replaced || 0) + stale.length;
+    }
+    const tx = all.filter(v => v.kind === 'text' && v.ready && !haveYt.has(v.yt));
+    for (const v of tx) {
+      if (STOP) break;
+      v.text = (await gh(v.file)).trim();
+      await rpc('izAoDd', [[[null, [v.title, v.text], null, null, null, null, null, null, null, null, 1]], nb, CTX]); rep.added++; rec[v.yt] = v.ver || ''; GM_setValue('txtVer', JSON.stringify(rec)); await human();
+    }
+    rep.added += yt.length;
+    for (let i = 0; i < 60 && !STOP; i++) { have = await sources(nb); if (!have.some(s => s.st === 1 || s.st == null)) break; await sleep(10000); }
+    rep.refused.push(...have.filter(s => s.st === 3).map(s => s.yt));
+    const sidOf = {}; have.filter(s => s.st !== 3 && s.yt).forEach(s => { sidOf[s.yt] = s.sid; });
+    const lab = await labels(nb), byName = {}; lab.forEach(l => { byName[l.name] = l; });
+    for (const s of B.sections) {
+      if (STOP) break;
+      const want = s.videos.map(v => sidOf[v.yt]).filter(Boolean); if (!want.length) continue;
+      const ex = byName[s.label];
+      if (!ex) { await rpc('agX4Bc', [CTX, nb, null, want, null, [[s.label], want]]); await human(); }
+      else { const add = want.filter(x => !ex.sids.includes(x)); if (add.length) { await rpc('le8sX', [CTX, nb, ex.id, [[null, add.map(x => [x])]]]); await human(); } }
+    }
+    await unselect(nb);
+    B._titles = {}; have.forEach(s => { if (s.yt) B._titles[s.yt] = s.title; });
+    return sidOf;
+  }
+
+  // ---------- comparison in the notebook chat (only the section's videos selected) ----------
+  const Q = 'Сравни по содержанию только выбранные источники: это видео YouTube и тексты-выжимки видео без речи (у текста в названии есть ссылка на видео). Какие источники только мелко повторяют другой выбранный источник и не дают нового? Для каждого такого источника выведи одну строку таблицы: название источника целиком | не полезно | название источника, который оставить, целиком | причина в пять слов. Названия пиши целиком, без сокращений. Если повторов нет, напиши только: повторов нет.';
+  const btn = f => [...document.querySelectorAll('button')].find(f);
+  const chat = () => [...document.querySelectorAll('textarea')].find(x => /Поле для запросов|Задайте вопрос/.test((x.getAttribute('aria-label') || '') + (x.placeholder || '')));
+  const labelBox = name => { const p = [...document.querySelectorAll('mat-expansion-panel')].find(p => (p.querySelector('.label-name') || {}).textContent === name); return p && p.querySelector('input[type=checkbox]'); };
+  async function clearChat() {
+    const mb = btn(b => b.getAttribute('aria-label') === 'Настройки блокнота'); if (!mb) return; mb.click(); await sleep(900);
+    const it = [...document.querySelectorAll('.mat-mdc-menu-item,[role=menuitem]')].find(e => /Удалить историю чата/.test(e.innerText));
+    if (!it) { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return; }
+    it.click();
+    for (let i = 0; i < 14; i++) { const d = [...document.querySelectorAll('mat-dialog-container')].find(x => /историю чата/.test(x.innerText)); const b = d && [...d.querySelectorAll('button')].find(b => /^\s*Удалить\s*$/.test(b.innerText)); if (b) { b.click(); await sleep(2500); return; } await sleep(500); }
+  }
+  async function openNotebook(nb) {
+    if (location.pathname.endsWith(nb)) return;
+    history.pushState({}, '', '/u/3/notebook/' + nb + '?authuser=3'); unsafeWindow.dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+    for (let i = 0; i < 30; i++) { await sleep(1000); if (document.querySelectorAll('mat-expansion-panel').length && chat()) break; }
+    await sleep(3000);
+  }
+  // Owner 30.11: 2 sources ticked on the left, but the answer used 3. A kept note is listed with the sources and is
+  // ticked by itself, so it slipped into the next question. Before every question: untick everything with the page's
+  // own "select all" box (tick all, then untick all), then tick only the section folder.
+  async function untickAll() {
+    const all = [...document.querySelectorAll('input[type=checkbox]')].find(c => /Выбрать все|Select all/i.test((c.getAttribute('aria-label') || '') + ((c.closest('label,div') || {}).innerText || '').slice(0, 60)));
+    if (!all) return false;
+    if (all.checked || all.indeterminate) { all.click(); await sleep(1500); }
+    if (all.checked) { all.click(); await sleep(1500); }
+    return !all.checked;
+  }
+  async function ask(label) {
+    await untickAll();
+    const c = labelBox(label); if (!c) throw new Error('нет папки');
+    if (!c.checked) { c.click(); await sleep(2500); }
+    await clearChat();
+    const t = chat(); t.focus();
+    Object.getOwnPropertyDescriptor(unsafeWindow.HTMLTextAreaElement.prototype, 'value').set.call(t, Q);
+    t.dispatchEvent(new Event('input', { bubbles: true })); await sleep(1000);
+    const sb = btn(b => /arrow_upward|arrow_forward/.test(b.innerText) && !b.disabled && b.closest('form,.query-box,chat-panel,section'));
+    if (!sb) throw new Error('нет кнопки отправки');
+    const before = document.querySelectorAll('chat-message').length;
+    sb.click(); await sleep(4000);
+    // A "stop" button can stay on the page after the answer (found 28.11), so it is not used.
+    let lm = null; try { lm = await waitDone(() => { const ms = document.querySelectorAll('chat-message'); return ms.length > before ? ms[ms.length - 1] : null; }); } catch (_) {}
+    const rows = lm ? [...lm.querySelectorAll('tr')].map(tr => [...tr.querySelectorAll('td,th')].map(td => td.innerText.replace(/\s+/g, ' ').trim())) : [];
+    const c2 = labelBox(label); if (c2 && c2.checked) { c2.click(); await sleep(1500); }
+    if (!lm) throw new Error('ответ не дождалась');
+    return rows.filter(r => r.length >= 2 && /не полезно/i.test(r[1] || ''));
+  }
+
+
+  // ---------- extract of every video (Owner 2026-11-29: after ALL videos of the topic are in and compared) ----------
+  // One question per video, so that one answer = one note (DEC-316: one note per video, notes only for the Owner).
+  // Only the video's section folder is selected (notes are never selected), the chat is cleared before each question.
+  const XTPL = (v, title, topicRu) => 'Task: write a maximum-detail extract in English of ONE source of this notebook: the source titled exactly "' + title + '" (YouTube video id ' + v.yt + '). Use only this source; do not mix in other sources. Zero filler; keep every nuance, number, tool, price, prompt, setting and step. A fact taken only from a video is a SIGNAL: mark it [SIGNAL]; mark facts that may age [MAY OUTDATE]. If this source is not among the selected sources, answer only the word NOT-IN-NOTEBOOK.\n' +
+    'Format: start with YAML front matter between two lines "---" with fields id: "' + v.yt + '", title (exact), channel, published (YYYY-MM-DD), confirmed_on: "' + today() + '", topic: "' + topicRu + '", usefulness_roles (list), ai_in_video (yes|no), taken_from: "' + (v.kind === 'text' ? 'screen' : 'speech') + '", shelf_life (evergreen|months|weeks), status: "current"; then the line "> SIGNAL RULE: A fact taken only from a video is a SIGNAL, not a confirmed fact."; then sections in exactly this order, each as a heading: ## Essence; ## Facts and numbers; ## Tools and models; ## Step-by-step; ## Prompts, settings, code from screen; ## Limits and errors; ## Service ideas - WORLD MARKET (a separate line starting "AZ note:" only if directly relevant to Azerbaijan); ## What to verify in practice.';
+  // the answer as markdown: headings, lists and tables survive (innerText would lose the "##" marks)
+  function toMd(node) {
+    const c = node.cloneNode(true); c.querySelectorAll('button,mat-icon,.citation-marker,sup').forEach(x => x.remove());
+    const out = [];
+    // a detached copy has no layout, so innerText would equal textContent and lose line breaks: walk the text ourselves
+    const txt = e => [...e.childNodes].map(n => n.nodeType === 3 ? n.textContent : n.nodeType !== 1 ? '' : n.tagName === 'BR' ? '\n' : txt(n) + (/^(P|DIV|LI|TR|H[1-6])$/.test(n.tagName) ? '\n' : '')).join('');
+    const walk = e => {
+      for (const n of e.childNodes) {
+        if (n.nodeType === 3) { const t = n.textContent.replace(/\s+/g, ' '); if (t.trim()) out.push({ inl: t }); continue; }
+        if (n.nodeType !== 1) continue;
+        const tg = n.tagName;
+        if (/^H[1-6]$/.test(tg)) out.push({ blk: '#'.repeat(Math.max(2, +tg[1])) + ' ' + txt(n).replace(/\s+/g, ' ').trim() });
+        else if ((tg === 'P' || tg === 'DIV') && n.children.length === 1 && /^(STRONG|B)$/.test(n.children[0].tagName) && txt(n).trim() === txt(n.children[0]).trim() && txt(n).trim().length < 80) out.push({ blk: '## ' + txt(n).replace(/\s+/g, ' ').trim().replace(/^#+\s*/, '') });
+        else if (tg === 'P') out.push({ blk: txt(n).replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').trim() });
+        else if (tg === 'LI') out.push({ blk: '- ' + txt(n).replace(/\s+/g, ' ').trim() });
+        else if (tg === 'TR') out.push({ blk: '| ' + [...n.children].map(td => txt(td).replace(/\s+/g, ' ').trim()).join(' | ') + ' |' });
+        else if (tg === 'PRE') out.push({ blk: '```\n' + n.textContent.trim() + '\n```' });
+        else if (tg === 'HR') out.push({ blk: '---' });
+        else if (tg === 'BR') out.push({ inl: '\n' });
+        else walk(n);
+      }
+    };
+    walk(c);
+    let md = '', line = '';
+    for (const o of out) { if (o.blk !== undefined) { if (line.trim()) md += line.trim() + '\n\n'; line = ''; md += o.blk + '\n\n'; } else line += o.inl; }
+    if (line.trim()) md += line.trim() + '\n';
+    // a front matter rendered as text: put the "---" fences back around the field lines
+    return md.replace(/\n{3,}/g, '\n\n').trim() + '\n';
+  }
+  // 30.11: the copied markup glued headings to text. The text as it is SEEN (innerText of the live message keeps every
+  // line break) is cleaner; the known section names are then put on their own lines as "##" headings.
+  const SECTIONS = ['Essence', 'Facts and numbers', 'Tools and models', 'Step-by-step', 'Prompts, settings, code from screen', 'Limits and errors', 'Service ideas - WORLD MARKET', 'What to verify in practice'];
+  function liveMd(lm) {
+    let t = lm.innerText.split('\n').filter(x => !/^\s*(Сохранить в заметке|content_copy|thumb_up|thumb_down|more_vert|keep|bookmark|\d{1,3})\s*$/.test(x)).join('\n');
+    for (const n of SECTIONS) {
+      const e = n.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
+      t = t.replace(new RegExp('\\n?[ \\t]*(?:#+[ \\t]*)?' + e + '[ \\t]*(?:\\n|(?=[A-Z0-9\\-*•]))', 'i'), '\n\n## ' + n + '\n');
+    }
+    t = t.replace(/^\s*---\s*\n+/, '---\n').replace(/\n{3,}/g, '\n\n');
+    return t.trim() + '\n';
+  }
+  function checkExtract(md, v) {
+    if (/NOT-IN-NOTEBOOK/.test(md) && md.length < 400) return 'нет в блокноте';
+    if (/не могу вам ответить|can't answer|cannot answer/i.test(md) && md.length < 600) return 'отказ';
+    if (!md.includes(v.yt)) return 'нет id видео';
+    if (!/Essence/i.test(md) || !/Facts and numbers/i.test(md)) return 'нет разделов';
+    if (md.length < 1500) return 'слишком коротко';
+    return '';
+  }
+  // 21.11: after saving, the note window opens and the chat field disappears - go back to the chat
+  async function backToChat() {
+    for (let i = 0; i < 6 && !chat(); i++) {
+      const back = btn(b => /arrow_back|Назад/.test(b.innerText + (b.getAttribute('aria-label') || '')));
+      const tab = [...document.querySelectorAll('[role=tab],button')].find(b => /^\s*Чат\s*$/.test(b.innerText));
+      (back || tab) ? (back || tab).click() : document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await sleep(2000);
+    }
+  }
+  // only the button of THIS answer is pressed: nothing but an extract ever goes into the notes (DEC-316).
+  // Owner 30.11: the note opened but vanished when folded - it was never kept. Now the note is CHECKED: since 21.11 notes
+  // are listed with the sources, so their number must grow by one. Several ways to finish the save are tried in turn,
+  // the page around the note is stored in the repository for analysis, and the way that worked goes to the report.
+  const nbNow = () => (location.pathname.match(/notebook\/([0-9a-f-]{36})/) || [])[1];
+  const countAll = async nb => { const p = await rpc('rLM1Ne', [nb, null, [2], null, 0]); return ((p && p[0] && p[0][1]) || []).length; };
+  // 30.11 evening, version 2.50 stopped: "note not saved" twice, yet the Owner's screenshot shows the notes ARE kept.
+  // Cause: rLM1Ne lists only sources, a note never changes its number. Now three independent counts are taken and any
+  // growth means the note is kept: page sources (rLM1Ne), page notes (cFji9) and the tick boxes of the left column
+  // (a new note appears there with its own box, Owner 30.11). The first saves store all counts for analysis.
+  const countNotes = async nb => { try { const p = await rpc('cFji9', [nb]); return Array.isArray(p && p[0]) ? p[0].length : -1; } catch (_) { return -1; } };
+  const countBoxes = () => document.querySelectorAll('input[type=checkbox]').length;
+  async function counts(nb) { return { src: nb ? await countAll(nb).catch(() => -1) : -1, notes: nb ? await countNotes(nb) : -1, boxes: countBoxes() }; }
+  const grewFrom = (a, b) => (b.src > a.src && a.src >= 0) || (b.notes > a.notes && a.notes >= 0) || b.boxes > a.boxes;
+  async function saveNote(lm, yt) {
+    const nb = nbNow(); const c0 = await counts(nb); const n0 = c0.src; const seen = [];
+    const sv = [...lm.querySelectorAll('button')].find(b => /Сохранить в заметке|Save to note/i.test(b.innerText + (b.getAttribute('aria-label') || '')));
+    if (!sv) return { ok: false, how: 'нет кнопки' };
+    sv.click();
+    const grew = async () => { for (let i = 0; i < 6; i++) { await sleep(2500); const c = await counts(nb); seen.push(c); if (grewFrom(c0, c)) return true; } return false; };
+    let how = '';
+    if (await grew()) how = 'сразу';
+    else {
+      // store the page around the note once, for analysis
+      try { const area = [...document.querySelectorAll('note-editor,.note-editor,[class*=note],studio-panel,[class*=studio]')].map(e => e.outerHTML).join('\n').slice(0, 30000);
+        await ghPut('registry/notebooklm/extract-debug/note-' + yt + '.html', area || document.body.innerHTML.slice(0, 30000), 'Заметка: разбор ' + yt); } catch (_) {}
+      const fin = btn(b => /^\s*(Сохранить|Готово|Save|Done)\s*$/i.test(b.innerText) || /^(Сохранить|Готово|Save|Done)$/i.test(b.getAttribute('aria-label') || ''));
+      if (fin) { fin.click(); if (await grew()) how = 'кнопка ' + fin.innerText.trim(); }
+    }
+    await backToChat();
+    if (!how) { const c = await counts(nb); seen.push(c); if (grewFrom(c0, c)) how = 'после возврата'; }
+    const dn = +GM_getValue('noteDiag', 0);
+    if (dn < 3 || !how) { GM_setValue('noteDiag', dn + 1);
+      try { await ghPut('registry/notebooklm/extract-debug/note-check-' + yt + '.json', JSON.stringify({ version: VER, yt, how, before: c0, after: seen }, null, 1), 'Заметка: проверка ' + yt); } catch (_) {} }
+    return { ok: !!how, how: how || 'не сохранилась', n0 };
+  }
+  // send one question in the open chat and wait for the whole answer (its action row stays unchanged for 12 s)
+  // Owner 2026-11-30: answers are written in seconds, but the program waited ~10 minutes. The old test needed the
+  // visible text "Сохранить в заметке" AND an unchanged visible length; one of them did not settle. Now: the message has
+  // its save button (searched in the markup, visible or not) and its text without digits stayed the same for 3 checks
+  // 2 s apart. The time of every wait goes to the report (waits) to see it in the repository.
+  const WAITS = [];
+  async function waitDone(pick) {
+    const t0 = Date.now(); let lm = null, last = null, same = 0;
+    for (let k = 0; k < 300; k++) {   // up to 10 minutes
+      await sleep(2000);
+      lm = pick(); if (!lm) { same = 0; continue; }
+      const has = /Сохранить в заметке/.test(lm.textContent) || [...lm.querySelectorAll('button,[aria-label]')].some(b => /Сохранить в заметке|Save to note/i.test((b.getAttribute('aria-label') || '') + b.textContent));
+      const tx = lm.textContent.replace(/\d+/g, '').replace(/\s+/g, ' ');
+      if (has && tx.length > 40 && tx === last) { if (++same >= 3) break; } else same = 0;
+      last = tx;
+    }
+    WAITS.push(Math.round((Date.now() - t0) / 1000));
+    if (!lm || same < 3) throw new Error('ответ не дождалась');
+    return lm;
+  }
+  async function sendAndWait(text) {
+    const before = document.querySelectorAll('chat-message').length;
+    const t = chat(); if (!t) throw new Error('нет поля чата'); t.focus();
+    Object.getOwnPropertyDescriptor(unsafeWindow.HTMLTextAreaElement.prototype, 'value').set.call(t, text);
+    t.dispatchEvent(new Event('input', { bubbles: true })); await sleep(1000);
+    const sb = btn(b => /arrow_upward|arrow_forward/.test(b.innerText) && !b.disabled && b.closest('form,.query-box,chat-panel,section'));
+    if (!sb) throw new Error('нет кнопки отправки');
+    sb.click(); await sleep(4000);
+    return await waitDone(() => { const ms = document.querySelectorAll('chat-message'); return ms.length > before ? ms[ms.length - 1] : null; });
+  }
+  // Owner 2026-11-30: the extract for the repository is English; the NOTE in the notebook is its full Russian translation,
+  // asked in the same chat right after the English answer, so that the Owner can read and use it in this notebook
+  // 30.11 (screenshot): the note is kept, but its name is made up by Google ("Доход на ИИ"); the first line asks for the
+  // video's own title so that the note can be found by it
+  const RU = 'Первой строкой выведи заголовок: «Выжимка: ' + '%T%' + '». Затем переведи свой предыдущий ответ на русский язык целиком, ничего не сокращая и не добавляя: сохрани все разделы, порядок, списки, числа, цены, названия инструментов, промпты и пометки [SIGNAL] и [MAY OUTDATE]. Заголовки разделов тоже переведи. Выведи только перевод.';
+  async function askExtract(label, v, title, topicRu, onEnglish, ruMin) {
+    await untickAll();
+    const c = labelBox(label); if (!c) throw new Error('нет папки');
+    if (!c.checked) { c.click(); await sleep(2500); }
+    try {
+      await clearChat();
+      const en = await sendAndWait(XTPL(v, title, topicRu));
+      const md = liveMd(en);
+      await onEnglish(md);   // throws when the English extract is bad or not stored: then no note is made
+      await sleep(5000 + Math.random() * 10000);
+      const ru = await sendAndWait(RU.replace('%T%', title.replace(/[«»]/g, '"')));
+      const rt = ru.innerText.replace(/Сохранить в заметке/g, '');
+      // Owner 30.11: a Russian translation is never shorter than the English text (measured); the share is set in the manifest
+      if ((rt.match(/[А-Яа-яЁё]/g) || []).length < 800 || rt.length < md.length * ruMin) throw new Error('перевод короче английского: ' + rt.length + ' из ' + md.length);
+      ru._en = md.length; ru._ru = rt.length;
+      return ru;
+    } finally { const c2 = labelBox(label); if (c2 && c2.checked) { c2.click(); await sleep(1500); } }
+  }
+  async function ghList(dir) {
+    const key = GM_getValue('ghKey', ''); if (!key) return null;
+    const r = await req({ method: 'GET', url: `https://api.github.com/repos/${REPO}/contents/${encodeURI(dir)}?ref=main`, headers: { Authorization: 'Bearer ' + key, Accept: 'application/vnd.github+json' } });
+    if (r.status === 404) return new Set();
+    if (r.status !== 200) throw new Error('GitHub ' + r.status + ' ' + dir);
+    return new Set(JSON.parse(r.responseText).map(f => f.name.replace(/\.md$/, '')));
+  }
+  // budget: a bounded number of extracts per run and per Baku day; the rest waits for the next check (30 minutes)
+  const X_PER_RUN = 25, X_PER_DAY = 150;   // two questions per video (English + Russian)
+  async function extractNotebook(tp, B, nb, sig, r, rep) {
+    // a result with repeats must first be applied by the cloud (the repeats leave the bundle), else a repeat gets an extract
+    const applied = new Set(JSON.parse(await gh('registry/notebooklm/applied-userscript-results.json')));
+    const wait = [...(tp.wait_applied || []), ...JSON.parse(GM_getValue('posted', '[]'))].filter(f => !applied.has(f));
+    if (wait.length) { r.extract_wait = wait; rep.x_more = true; L('выжимки ждут облако: ' + wait.length + ' итог(а) с повторами'); return; }
+    const have = await ghList(tp.knowledge); if (!have) { r.errors.push('выжимки: нет ключа GitHub'); return; }
+    const dw = JSON.parse(GM_getValue('dropWait', '{}')), fails = JSON.parse(GM_getValue('xFails2', '{}'));
+    const day = JSON.parse(GM_getValue('xDay', '{}')); if (day.d !== today()) { day.d = today(); day.n = 0; }
+    const todo = [];
+    for (const s of B.sections) {
+      const ids = (s._m || '').replace(/^r\d+#/, '');
+      if (dw[nb + '|' + s.label] !== undefined) { if (dw[nb + '|' + s.label] === ids) continue; delete dw[nb + '|' + s.label]; }
+      const n = ids ? ids.split(',').length : 0;
+      const compared = n < 2 || !s._f || sig[nb + '|' + s.label] === s._m;   // its comparison is current
+      if (!compared) continue;
+      const nd0 = JSON.parse(GM_getValue('notesDone', '{}'));
+      const nm = Object.assign({}, ...(tp.redo_notes || []).filter(y => !nd0[y]).map(y => ({ [y]: 1 })), JSON.parse(GM_getValue('noteMissing', '{}')));
+      for (const v of s.videos) if (B._sidOf[v.yt] && (!have.has(v.yt) || nm[v.yt]) && (fails[v.yt] || 0) < 3) todo.push({ s, v });
+    }
+    GM_setValue('dropWait', JSON.stringify(dw));
+    r.extract_left = todo.length;
+    if (!todo.length) return;
+    if (GM_getValue('xHalt', '') === VER) { r.errors.push('выжимка: остановлена после сбоев подряд, ждёт новую версию'); return; }
+    await openNotebook(nb); L('блокнот ' + r.n + ': выжимки, осталось ' + todo.length);
+    let inRow = 0;
+    for (const { s, v } of todo) {
+      if (STOP || rep.x_done >= X_PER_RUN || day.n >= X_PER_DAY) { rep.x_more = true; break; }
+      const title = (B._titles || {})[v.yt] || v.title || v.yt;
+      try {
+        const lm = await askExtract(s.label, v, title, tp.topic_ru || tp.topic, async md => {
+          const bad = checkExtract(md, v); if (bad) throw new Error(bad);
+          const ok = await ghPut(tp.knowledge + '/' + v.yt + '.md', md, 'Выжимка видео ' + v.yt + ' (программа в браузере)');
+          if (!ok) throw new Error('не записалась в хранилище');
+        }, tp.ru_min_ratio || 0.9);
+        const sn = await saveNote(lm, v.yt);
+        r.extracted.push(v.yt);
+        if (!sn.ok) throw new Error('заметка не сохранилась (' + sn.how + ')');   // counted as a failure: 2 in a row stop the extracts
+        (r.notes = r.notes || []).push({ yt: v.yt, en: lm._en, ru: lm._ru, note: sn.how });
+        const nm = JSON.parse(GM_getValue('noteMissing', '{}')); delete nm[v.yt]; GM_setValue('noteMissing', JSON.stringify(nm));
+        const nd = JSON.parse(GM_getValue('notesDone', '{}')); nd[v.yt] = 1; GM_setValue('notesDone', JSON.stringify(nd));
+        rep.x_done++; day.n++; GM_setValue('xDay', JSON.stringify(day)); inRow = 0;
+      } catch (e) {
+        // Owner 2026-11-30: the internet went off and on. A lost connection is not the video's fault: no failed try is
+        // counted, the run stops and the next check (30 minutes) continues from the same video.
+        if (!navigator.onLine || /сеть|время|GitHub|нет ответа|не записалась|ответ не дождалась/.test(e.message)) {
+          r.errors.push(v.yt + ': связь: ' + e.message); rep.x_more = true; await backToChat(); break;
+        }
+        fails[v.yt] = (fails[v.yt] || 0) + 1; GM_setValue('xFails2', JSON.stringify(fails));
+        L(v.yt + ': ' + e.message);
+        try { const ms = document.querySelectorAll('chat-message'), m = ms[ms.length - 1];
+          await ghPut('registry/notebooklm/extract-debug/' + v.yt + '.md', '# ' + e.message + '\n\n## md\n\n' + (m ? toMd(m).slice(0, 6000) : '(нет ответа)') + '\n\n## html\n\n```\n' + (m ? m.innerHTML.slice(0, 6000) : '') + '\n```\n', 'Выжимка: разбор сбоя ' + v.yt); } catch (_) {}
+        if (++inRow >= 2) { GM_setValue('xHalt', VER); r.errors.push('выжимка: два сбоя подряд — выжимки остановлены до новой версии'); break; }
+        // the English file may already be stored: remember that this video still needs its Russian note
+        const nm = JSON.parse(GM_getValue('noteMissing', '{}')); nm[v.yt] = 1; GM_setValue('noteMissing', JSON.stringify(nm));
+        r.errors.push(v.yt + ': выжимка: ' + e.message);
+        await backToChat();
+      }
+      await sleep(20000 + Math.random() * 40000);   // pause like a person between questions
+    }
+    r.extract_left = todo.length - r.extracted.length;
+    if (r.extract_left > 0) rep.x_more = true;
+  }
+
+  // ---------- one full run ----------
+  async function run(why) {
+    if (RUNNING) return;
+    // one run for the whole browser: several open notebook tabs must not work at the same time
+    const ME = Math.random().toString(36).slice(2), lk = JSON.parse(GM_getValue('lock', '{}'));
+    // Owner 30.11: waiting 11 minutes after a page reload is too long. The running tab renews its mark every 20 s and
+    // removes it when the page closes, so a mark older than 60 s belongs to a closed page.
+    if (lk.id && Date.now() - lk.t < 60000) { L('уже работает в другой вкладке — повтор через 70 секунд'); setTimeout(tick, 70000); return; }
+    GM_setValue('lock', JSON.stringify({ id: ME, t: Date.now() })); await sleep(3000);
+    if (JSON.parse(GM_getValue('lock', '{}')).id !== ME) { L('уже работает в другой вкладке'); return; }
+    const beat = setInterval(() => GM_setValue('lock', JSON.stringify({ id: ME, t: Date.now() })), 20000);
+    unsafeWindow.addEventListener('pagehide', () => { if (JSON.parse(GM_getValue('lock', '{}')).id === ME) GM_setValue('lock', '{}'); });
+    RUNNING = true; STOP = false; LOG = [];
+    const rep = { date: today(), started: new Date().toISOString(), why, version: VER, topics: [], x_done: 0 };
+    try {
+      L('Начало (' + why + '), версия ' + VER);
+      const man = JSON.parse(await gh(MANIFEST));
+      const sig = JSON.parse(GM_getValue('sig', '{}'));
+      for (const tp of man.topics) {
+        const ids = JSON.parse(await gh(tp.notebooks)).notebooks;
+        for (const n of Object.keys(ids)) {
+          if (STOP) break;
+          const nb = ids[n], B = JSON.parse(await gh(tp.bundles + '/nb' + n + '.json'));
+          const r = { topic: tp.topic, n: +n, nb, added: 0, refused: [], compared: [], duplicates: [], extracted: [], errors: [] };
+          rep.topics.push(r);
+          L(tp.topic + ' · блокнот ' + n + ': загрузка');
+          const sidOf = await fill(B, nb, r); B._sidOf = sidOf;
+          // compare a section when it has 2+ videos and its member list changed since the last comparison
+          const todo = B.sections.filter(s => { const rp = JSON.parse(GM_getValue('txtReplaced', '{}')); const ids = s.videos.map(v => v.yt).filter(y => sidOf[y]).sort().map(y => rp[y] ? y + '@' + rp[y] : y).join(',');
+            // a replaced text makes its section compare again; compare_round: compare every section of this notebook again
+            const m = (B.compare_round ? 'r' + B.compare_round + '#' : '') + ids; s._m = m;
+            const fresh = s.needs_compare || !!B.compare_round || s.videos.some(v => v.kind === 'text'); s._f = fresh;  // families and sections with new arrivals
+            return fresh && ids.split(',').length >= 2 && sig[nb + '|' + s.label] !== m; });
+          if (todo.length) { await openNotebook(nb); L('блокнот ' + n + ': сравнение разделов ' + todo.length); }
+          for (const s of todo) {
+            if (STOP) break;
+            try { const d = await ask(s.label); r.compared.push(s.label); d.forEach(x => r.duplicates.push({ label: s.label, drop: x[0], keep: x[2] || '', why: x[3] || '' })); sig[nb + '|' + s.label] = s._m; GM_setValue('sig', JSON.stringify(sig));
+              // a found repeat waits for the cloud to drop it: the section is not extracted until its members change
+              if (d.length) { const dw = JSON.parse(GM_getValue('dropWait', '{}')); dw[nb + '|' + s.label] = s._m.replace(/^r\d+#/, ''); GM_setValue('dropWait', JSON.stringify(dw)); } }
+            catch (e) { r.errors.push(s.label + ': ' + e.message); }
+            await sleep(15000 + Math.random() * 30000);   // pause like a person between questions
+          }
+          if (tp.extract && !STOP) await extractNotebook(tp, B, nb, sig, r, rep);
+          L('блокнот ' + n + ': добавлено ' + r.added + ', сравнено ' + r.compared.length + ', повторов ' + r.duplicates.length + ', выжимок ' + r.extracted.length + (r.errors.length ? ', ошибок ' + r.errors.length : ''));
+        }
+      }
+    } catch (e) { rep.error = String(e); L('ОШИБКА ' + e.message); }
+    rep.waits_s = WAITS.slice(-60); rep.finished = new Date().toISOString(); if (STOP) rep.stopped = true;   // a stopped run is not complete
+    GM_setValue('lastRun', rep.date); GM_setValue('lastReport', JSON.stringify(rep));
+    try {
+      const fn = rep.date + '-' + Date.now() + '.json';
+      const ok = await ghPut('registry/notebooklm/userscript-results/' + fn, JSON.stringify(rep, null, 1), 'Блокноты: итог программы в браузере ' + rep.date);
+      if (ok && rep.topics.some(t => t.duplicates.length)) { const ps = JSON.parse(GM_getValue('posted', '[]')); ps.push(fn); GM_setValue('posted', JSON.stringify(ps.slice(-50))); }
+      L(ok ? 'Итог записан в хранилище' : 'Итог сохранён только в браузере (нет ключа GitHub)');
+    } catch (e) { L('Итог не записан: ' + e.message); }
+    clearInterval(beat); GM_setValue('lock', '{}'); RUNNING = false; L('Готово');
+  }
+
+  // ---------- automatic start: no clock, no fixed hour ----------
+  // Every 30 minutes the program reads the bundles (a few small files). It runs when they changed since the last
+  // run that finished without errors - so a late, slow or failed cloud run only delays the work, and a run that
+  // stopped on an error (network, page, Google refusal) is simply repeated at the next check.
+  async function bundleSig() {
+    const man = JSON.parse(await gh(MANIFEST)); let s = '';
+    for (const tp of man.topics) {
+      const ids = JSON.parse(await gh(tp.notebooks)).notebooks;
+      for (const n of Object.keys(ids)) { const B = JSON.parse(await gh(tp.bundles + '/nb' + n + '.json')); s += n + ':' + JSON.stringify(B.counts) + (B.compare_round ? '#r' + B.compare_round : '') + ';'; }
+    }
+    return s;
+  }
+  async function tick() {
+    if (RUNNING) return;
+    if (!navigator.onLine) { L('нет интернета — проверка через 30 минут'); return; }
+    try {
+      const sig = await bundleSig();
+      const lr = JSON.parse(GM_getValue('lastReport', '{}'));
+      // a new version of this program runs once at once (30.11: the update came after the last change of the bundles)
+      if (sig !== GM_getValue('doneSig', '') || lr.x_more || lr.version !== VER) {
+        await run('авто');
+        const r = JSON.parse(GM_getValue('lastReport', '{}'));
+        const clean = !r.error && !r.stopped && (r.topics || []).every(t => !t.errors.filter(e => !/выжимка|заметка|связь/.test(e)).length);
+        if (clean) GM_setValue('doneSig', sig);
+        // Owner 30.11: no needless waiting. Extracts left and no error: go on after a short pause like a person
+        // (2-4 minutes), not after half an hour; the limits per run and per day stay as they are (a run that did no
+        // extract - day limit reached, nothing ready - never starts a quick repeat).
+        if (r.x_more && r.x_done > 0 && !r.error && !r.stopped && !(r.topics || []).some(t => t.errors.some(e => /связь|остановлен/.test(e)))) setTimeout(tick, 120000 + Math.random() * 120000);
+      }
+    } catch (e) { L('проверка не удалась: ' + e.message + ' — повтор через 30 минут'); }
+  }
+  setTimeout(tick, 20000);
+  // new version: look every 2 minutes (only between runs); when the plain link already gives it (the link can be
+  // stale for a few minutes), open the install tab once for that version
+  const PUB = 'https://raw.githubusercontent.com/m-reqemsal-ai/zapuski-ii-arhitektora/main/userscript/ii-arhitektor-bloknoty.user.js';
+  const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   setInterval(async () => {
-    let n = null; try { n = await latest(); } catch (_) {}
-    if (n && n.code) { GM_setValue('mainCode', n.code); GM_setValue('mainSha', n.sha); }
-    if (!n || n.sha === mySha) return;
-    let lk = {}; try { lk = JSON.parse(GM_getValue('lock', '{}')); } catch (_) {}
-    if (lk.id && Date.now() - lk.t < 60000) return;   // a run is going: try again next minute
-    location.reload();
-  }, 60000);
+    if (RUNNING) return;
+    try {
+      const v = (/@version\s+(\S+)/.exec((await req({ method: 'GET', url: PUB })).responseText || '') || [])[1];
+      if (!v || !newer(v, VER) || GM_getValue('offered', '') === v) return;
+      GM_setValue('offered', v); L('Вышла версия ' + v + ': в новой вкладке нажми «Обновить»');
+      GM_openInTab(PUB, { active: true });
+    } catch (_) {}
+  }, 120000);
+  // when the connection comes back, look again in 2 minutes instead of waiting for the next half hour
+  unsafeWindow.addEventListener('online', () => { L('интернет вернулся'); setTimeout(tick, 120000); });
+  setInterval(tick, 30 * 60000);
+  // Chrome slows timers in tabs left alone for long (28.11: no run for 40 min after the bundles changed);
+  // an idle page reloads itself every 3 hours, which also loads a newer version of this program
+  const born = Date.now();
+  setInterval(() => { if (!RUNNING && Date.now() - born > 3 * 3600e3) location.reload(); }, 10 * 60000);
 })();
