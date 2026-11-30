@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      2.81
+// @version      2.93
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -67,7 +67,7 @@
   document.body.appendChild(box);
   const show = () => { box.querySelector('#iiaLog').textContent = LOG.slice(-25).join('\n'); };
   let LAST = Date.now();   // last sign of life of a run in THIS tab
-  const L = m => { LOG.push(new Date().toTimeString().slice(0, 5) + ' ' + m); if (RUNNING) { LAST = Date.now(); GM_setValue('prog', LAST); GM_setValue('sharedLog', JSON.stringify([VER].concat(LOG.slice(-30)))); } show(); console.log('[iia]', m); };
+  const L = m => { LOG.push(new Date().toTimeString().slice(0, 5) + ' ' + m); if (RUNNING) { LAST = Date.now(); GM_setValue('prog', LAST); GM_setValue('sharedLog', JSON.stringify([VER + (document.hidden ? ', скрытая вкладка' : ', видимая вкладка') + ', открыта ' + new Date(performance.timeOrigin).toTimeString().slice(0, 5)].concat(LOG.slice(-30)))); } show(); console.log('[iia]', m); };
   // 2.81: the log of the running tab is shared, so any other notebook tab shows where the run is (checked as text, without screenshots)
   const otherLog = () => { try { const a = JSON.parse(GM_getValue('sharedLog', '[]')); return a.length ? 'версия ' + a[0] + ': ' + a.slice(-8).join(' | ') : ''; } catch (_) { return ''; } };
   box.querySelector('#iiaRun').onclick = () => run('кнопка');
@@ -509,6 +509,7 @@
         const nm = JSON.parse(GM_getValue('noteMissing', '{}')); delete nm[v.yt]; GM_setValue('noteMissing', JSON.stringify(nm));
         const nd = JSON.parse(GM_getValue('notesDone', '{}')); nd[v.yt] = 1; GM_setValue('notesDone', JSON.stringify(nd));
         rep.x_done++; day.n++; GM_setValue('xDay', JSON.stringify(day)); inRow = 0;
+        L('выжимка ' + v.yt + ' записана (' + rep.x_done + ' за прогон)');   // 30.11: every stored extract is a sign of life for the 20-minute check
       } catch (e) {
         // Owner 2026-11-30: the internet went off and on. A lost connection is not the video's fault: no failed try is
         // counted, the run stops and the next check (30 minutes) continues from the same video.
@@ -569,7 +570,7 @@
           if (todo.length) { await openNotebook(nb); L('блокнот ' + n + ': сравнение разделов ' + todo.length); }
           for (const s of todo) {
             if (STOP) break;
-            try { const d = await ask(s.label); r.compared.push(s.label); d.forEach(x => r.duplicates.push({ label: s.label, drop: x[0], keep: x[2] || '', why: x[3] || '' })); sig[nb + '|' + s.label] = s._m; GM_setValue('sig', JSON.stringify(sig));
+            try { const d = await ask(s.label); r.compared.push(s.label); L('сравнён раздел ' + r.compared.length + ' из ' + todo.length); d.forEach(x => r.duplicates.push({ label: s.label, drop: x[0], keep: x[2] || '', why: x[3] || '' })); sig[nb + '|' + s.label] = s._m; GM_setValue('sig', JSON.stringify(sig));
               // a found repeat waits for the cloud to drop it: the section is not extracted until its members change
               if (d.length) { const dw = JSON.parse(GM_getValue('dropWait', '{}')); dw[nb + '|' + s.label] = s._m.replace(/^r\d+#/, ''); GM_setValue('dropWait', JSON.stringify(dw)); } }
             catch (e) { r.errors.push(s.label + ': ' + e.message); }
