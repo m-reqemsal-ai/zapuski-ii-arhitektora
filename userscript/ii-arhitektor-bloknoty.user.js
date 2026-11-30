@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      2.80
+// @version      2.81
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -67,7 +67,9 @@
   document.body.appendChild(box);
   const show = () => { box.querySelector('#iiaLog').textContent = LOG.slice(-25).join('\n'); };
   let LAST = Date.now();   // last sign of life of a run in THIS tab
-  const L = m => { if (RUNNING) { LAST = Date.now(); GM_setValue('prog', LAST); } LOG.push(new Date().toTimeString().slice(0, 5) + ' ' + m); show(); console.log('[iia]', m); };
+  const L = m => { LOG.push(new Date().toTimeString().slice(0, 5) + ' ' + m); if (RUNNING) { LAST = Date.now(); GM_setValue('prog', LAST); GM_setValue('sharedLog', JSON.stringify([VER].concat(LOG.slice(-30)))); } show(); console.log('[iia]', m); };
+  // 2.81: the log of the running tab is shared, so any other notebook tab shows where the run is (checked as text, without screenshots)
+  const otherLog = () => { try { const a = JSON.parse(GM_getValue('sharedLog', '[]')); return a.length ? 'версия ' + a[0] + ': ' + a.slice(-8).join(' | ') : ''; } catch (_) { return ''; } };
   box.querySelector('#iiaRun').onclick = () => run('кнопка');
   box.querySelector('#iiaStop').onclick = () => { STOP = true; L('остановка…'); };
   GM_registerMenuCommand('Указать ключ GitHub', () => {
@@ -538,7 +540,7 @@
     // removes it when the page closes, so a mark older than 60 s belongs to a closed page.
     // 30.11: a run in another tab hung for an hour while its mark was still renewed: a mark counts only while that run
     // shows signs of life (any log line of a run) in the last 20 minutes
-    if (lk.id && Date.now() - lk.t < 60000 && Date.now() - +GM_getValue('prog', 0) < 20 * 60000) { L('уже работает в другой вкладке — повтор через 70 секунд'); setTimeout(tick, 70000); return; }
+    if (lk.id && Date.now() - lk.t < 60000 && Date.now() - +GM_getValue('prog', 0) < 20 * 60000) { L('уже работает в другой вкладке — повтор через 70 секунд; там: ' + otherLog()); setTimeout(tick, 70000); return; }
     GM_setValue('lock', JSON.stringify({ id: ME, t: Date.now() })); await sleep(3000);
     if (JSON.parse(GM_getValue('lock', '{}')).id !== ME) { L('уже работает в другой вкладке'); return; }
     const beat = setInterval(() => GM_setValue('lock', JSON.stringify({ id: ME, t: Date.now() })), 20000);
