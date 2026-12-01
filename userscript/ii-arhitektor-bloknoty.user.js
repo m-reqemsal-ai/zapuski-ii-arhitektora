@@ -304,7 +304,7 @@
   // line break) is cleaner; the known section names are then put on their own lines as "##" headings.
   const SECTIONS = ['Суть', 'Факты и числа', 'Инструменты и модели', 'Пошагово', 'Промпты, настройки, код с экрана', 'Ограничения и ошибки', 'Идеи услуг — МИРОВОЙ РЫНОК', 'Что проверить на практике'];   // 3.19: Russian extract
   function liveMd(lm) {
-    let t = lm.innerText.split('\n').filter(x => !/^\s*(Сохранить в заметке|content_copy|thumb_up|thumb_down|more_vert|more_horiz|keep|bookmark|\d{1,3})\s*$/.test(x)).join('\n');
+    let t = lm.innerText.replace(/\n[ \t]*more_horiz[ \t]*\n(?=[.,;:!?)])/g, '').split('\n').filter(x => !/^\s*(Сохранить в заметке|content_copy|thumb_up|thumb_down|more_vert|more_horiz|keep|bookmark|\d{1,3})\s*$/.test(x)).join('\n');
     for (const n of SECTIONS) {
       const e = n.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
       t = t.replace(new RegExp('\\n?[ \\t]*(?:#+[ \\t]*)?' + e + '[ \\t]*(?:\\n|(?=[A-ZА-ЯЁ0-9\\-*•]))', 'i'), '\n\n## ' + n + '\n');
