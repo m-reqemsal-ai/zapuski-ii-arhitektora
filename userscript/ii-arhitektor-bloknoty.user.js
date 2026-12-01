@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      3.22
+// @version      3.23
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео одним вопросом сразу на русском (файл в хранилище и одна заметка на видео; английский файл делает облако) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -668,7 +668,8 @@
         // counted, the run stops and the next check (30 minutes) continues from the same video.
         const lim = limitText();
         if (lim) { r.errors.push(v.yt + ': связь: лимит NotebookLM: ' + lim); rep.x_more = true; rep.limit = lim; L('лимит NotebookLM — жду обнуления, видео не считается неудачным'); await backToChat(); break; }
-        if (!navigator.onLine || /сеть|время|GitHub|нет ответа|не записалась|ответ не дождалась|страница:/.test(e.message)) {
+        // 3.23 (1.12): when the NotebookLM limit is spent the send button is disabled - "нет кнопки отправки" twice halted every tab
+        if (!navigator.onLine || /сеть|время|GitHub|нет ответа|не записалась|ответ не дождалась|страница:|нет кнопки отправки|нет поля чата/.test(e.message)) {
           r.errors.push(v.yt + ': связь: ' + e.message); rep.x_more = true; await backToChat(); break;
         }
         // 3.22: a video whose box cannot be found is skipped (no question was asked, the limit is not spent) and does
