@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      2.93
+// @version      2.95
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -391,11 +391,14 @@
     const pk = await pickSource(label, title, n || 99, v.yt); v._sel = pk.how;
     try {
       await clearChat();
+      L(v.yt + ': выбран один источник, вопрос на английском');
       const en = await sendAndWait(XTPL(v, title, topicRu));
-      const md = liveMd(en);
+      const md = liveMd(en); L(v.yt + ': английский ответ ' + md.length + ' знаков за ' + (WAITS[WAITS.length - 1] || '?') + ' с');
       await onEnglish(md);   // throws when the English extract is bad or not stored: then no note is made
       await sleep(5000 + Math.random() * 10000);
+      L(v.yt + ': английский записан, прошу перевод');
       const ru = await sendAndWait(RU.replace('%T%', title.replace(/[«»]/g, '"')));
+      L(v.yt + ': перевод получен за ' + (WAITS[WAITS.length - 1] || '?') + ' с');
       const rt = ru.innerText.replace(/Сохранить в заметке/g, '');
       // Owner 30.11: a Russian translation is never shorter than the English text (measured); the share is set in the manifest
       if ((rt.match(/[А-Яа-яЁё]/g) || []).length < 800 || rt.length < md.length * ruMin) throw new Error('перевод короче английского: ' + rt.length + ' из ' + md.length);
@@ -643,7 +646,20 @@
   // Chrome slows timers in tabs left alone for long (28.11: no run for 40 min after the bundles changed);
   // an idle page reloads itself every 3 hours, which also loads a newer version of this program
   // a run silent for 20 minutes is hung: the page reloads itself (the next run starts from where the work stopped)
-  setInterval(() => { if (RUNNING && Date.now() - LAST > 20 * 60000) { console.log('[iia] прогон завис — перезагрузка'); GM_setValue('lock', '{}'); location.reload(); } }, 60000);
+  let HUNG = false;
+  setInterval(async () => {
+    if (!RUNNING || HUNG || Date.now() - LAST <= 20 * 60000) return;
+    HUNG = true; console.log('[iia] прогон завис — запись журнала и перезагрузка');
+    // 1.12: two silent gaps of 20+ minutes between extracts; the log was lost with the reload, now it is kept first
+    try {
+      const ms = document.querySelectorAll('chat-message'), m = ms[ms.length - 1];
+      const info = { version: VER, at: new Date().toISOString(), hidden: document.hidden, log: LOG.slice(-40), waits_s: WAITS.slice(-20),
+        messages: ms.length, last_has_save: m ? /Сохранить в заметке|Save to note/i.test(m.textContent) : null,
+        last_text_tail: m ? m.textContent.replace(/\s+/g, ' ').slice(-1500) : '(нет ответа)' };
+      await Promise.race([ghPut('registry/notebooklm/extract-debug/hung-' + Date.now() + '.json', JSON.stringify(info, null, 1), 'Выжимка: разбор зависания (журнал перед перезагрузкой)'), sleep(30000)]);
+    } catch (_) {}
+    GM_setValue('lock', '{}'); location.reload();
+  }, 60000);
   const born = Date.now();
   setInterval(() => { if (!RUNNING && Date.now() - born > 3 * 3600e3) location.reload(); }, 10 * 60000);
 })();
