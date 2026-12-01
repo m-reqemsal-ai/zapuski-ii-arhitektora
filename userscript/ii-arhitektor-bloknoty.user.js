@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      3.17
-// @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
+// @version      3.19
+// @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео одним вопросом сразу на русском (файл в хранилище и одна заметка на видео; английский файл делает облако) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -262,8 +262,10 @@
   // ---------- extract of every video (Owner 2026-11-29: after ALL videos of the topic are in and compared) ----------
   // One question per video, so that one answer = one note (DEC-316: one note per video, notes only for the Owner).
   // Only the video's section folder is selected (notes are never selected), the chat is cleared before each question.
-  const XTPL = (v, title, topicRu) => 'Task: write a maximum-detail extract in English of ONE source of this notebook: the source titled exactly "' + title + '" (YouTube video id ' + v.yt + '). Use only this source; do not mix in other sources. Zero filler; keep every nuance, number, tool, price, prompt, setting and step. A fact taken only from a video is a SIGNAL: mark it [SIGNAL]; mark facts that may age [MAY OUTDATE]. If this source is not among the selected sources, answer only the word NOT-IN-NOTEBOOK.\n' +
-    'Format: start with YAML front matter between two lines "---" with fields id: "' + v.yt + '", title (exact), channel, published (YYYY-MM-DD), confirmed_on: "' + today() + '", topic: "' + topicRu + '", usefulness_roles (list), ai_in_video (yes|no), taken_from: "' + (v.kind === 'text' ? 'screen' : 'speech') + '", shelf_life (evergreen|months|weeks), status: "current", note_name_ru (a RUSSIAN name of this video\'s note, at most 70 characters, unique among all videos: name the concrete platform/tool, the method and, if present, the result or number, e.g. \"Etsy: ИИ-раскраски через Printify, 1000 $ в месяц\"; never generic phrases like \"Заработок на ИИ\" or \"ИИ-бизнес\"); then the line "> SIGNAL RULE: A fact taken only from a video is a SIGNAL, not a confirmed fact."; then sections in exactly this order, each as a heading: ## Essence; ## Facts and numbers; ## Tools and models; ## Step-by-step; ## Prompts, settings, code from screen; ## Limits and errors; ## Service ideas - WORLD MARKET (a separate line starting "AZ note:" only if directly relevant to Azerbaijan); ## What to verify in practice.';
+  // 3.19 DEC-338 (Owner 1.12): ONE question per video, the answer is the Russian extract itself (file + note); the English
+  // file for the library is translated from it by free Gemini in the cloud (programs/knowledge/translate_ru.py)
+  const XTPL = (v, title, topicRu) => 'Задание: напиши максимально подробную выжимку на РУССКОМ языке по ОДНОМУ источнику этого блокнота: источник с названием точно «' + title + '» (видео YouTube, id ' + v.yt + '). Используй только этот источник, другие не примешивай. Без воды; сохрани каждый нюанс, число, инструмент, цену, промпт, настройку и шаг. Названия платформ, инструментов и моделей, а также промпты и код оставь как в источнике. Факт, взятый только из видео, — сигнал: помечай его [СИГНАЛ]; факты, которые могут устареть, помечай [МОЖЕТ УСТАРЕТЬ]. Если этого источника нет среди выбранных, ответь только словом NOT-IN-NOTEBOOK.\n' +
+    'Формат: в начале служебный блок между двумя строками "---" с полями (названия полей латиницей, ровно как здесь): id: "' + v.yt + '", title (точное название видео, без перевода), channel, published (ГГГГ-ММ-ДД), confirmed_on: "' + today() + '", topic: "' + topicRu + '", usefulness_roles (список, на английском), ai_in_video (yes|no), taken_from: "' + (v.kind === 'text' ? 'screen' : 'speech') + '", shelf_life (evergreen|months|weeks), status: "current", note_name_ru (русское название заметки этого видео, не длиннее 70 знаков, не повторяющееся у других видео: назови конкретную платформу или инструмент, способ и, если есть, результат или число, например "Etsy: ИИ-раскраски через Printify, 1000 $ в месяц"; никогда общие фразы вроде "Заработок на ИИ" или "ИИ-бизнес"); затем строка "> ПРАВИЛО СИГНАЛА: факт, взятый только из видео, — сигнал, а не подтверждённый факт."; затем разделы строго в таком порядке, каждый заголовком: ## Суть; ## Факты и числа; ## Инструменты и модели; ## Пошагово; ## Промпты, настройки, код с экрана; ## Ограничения и ошибки; ## Идеи услуг — МИРОВОЙ РЫНОК (отдельная строка, начинающаяся словами "Заметка АЗ:", только если это прямо касается Азербайджана); ## Что проверить на практике.';
   // the answer as markdown: headings, lists and tables survive (innerText would lose the "##" marks)
   function toMd(node) {
     const c = node.cloneNode(true); c.querySelectorAll('button,mat-icon,.citation-marker,sup').forEach(x => x.remove());
@@ -295,12 +297,12 @@
   }
   // 30.11: the copied markup glued headings to text. The text as it is SEEN (innerText of the live message keeps every
   // line break) is cleaner; the known section names are then put on their own lines as "##" headings.
-  const SECTIONS = ['Essence', 'Facts and numbers', 'Tools and models', 'Step-by-step', 'Prompts, settings, code from screen', 'Limits and errors', 'Service ideas - WORLD MARKET', 'What to verify in practice'];
+  const SECTIONS = ['Суть', 'Факты и числа', 'Инструменты и модели', 'Пошагово', 'Промпты, настройки, код с экрана', 'Ограничения и ошибки', 'Идеи услуг — МИРОВОЙ РЫНОК', 'Что проверить на практике'];   // 3.19: Russian extract
   function liveMd(lm) {
-    let t = lm.innerText.split('\n').filter(x => !/^\s*(Сохранить в заметке|content_copy|thumb_up|thumb_down|more_vert|keep|bookmark|\d{1,3})\s*$/.test(x)).join('\n');
+    let t = lm.innerText.split('\n').filter(x => !/^\s*(Сохранить в заметке|content_copy|thumb_up|thumb_down|more_vert|more_horiz|keep|bookmark|\d{1,3})\s*$/.test(x)).join('\n');
     for (const n of SECTIONS) {
       const e = n.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
-      t = t.replace(new RegExp('\\n?[ \\t]*(?:#+[ \\t]*)?' + e + '[ \\t]*(?:\\n|(?=[A-Z0-9\\-*•]))', 'i'), '\n\n## ' + n + '\n');
+      t = t.replace(new RegExp('\\n?[ \\t]*(?:#+[ \\t]*)?' + e + '[ \\t]*(?:\\n|(?=[A-ZА-ЯЁ0-9\\-*•]))', 'i'), '\n\n## ' + n + '\n');
     }
     t = t.replace(/^\s*---\s*\n+/, '---\n').replace(/\n{3,}/g, '\n\n');
     return fixHead(t).trim() + '\n';
@@ -310,10 +312,11 @@
   const HEAD_KEYS = ['id', 'title', 'channel', 'published', 'confirmed_on', 'topic', 'usefulness_roles', 'ai_in_video', 'taken_from', 'shelf_life', 'status', 'note_name_ru'];
   function fixHead(t) {
     t = t.replace(/^\s*(?:Thoughts|Мысли|Размышления)\s*\n(?:[^\n]*\n){0,80}?\s*expand_(?:more|less)\s*\n/, '').replace(/^(?:\s*(?:Thoughts|Мысли|Размышления|expand_more|expand_less)\s*\n)+/, '');
-    const cut = t.search(/\n\s*(?:>\s*SIGNAL RULE|##\s)/); if (cut < 0) return t;
+    const cut = t.search(/\n\s*(?:>\s*(?:SIGNAL RULE|ПРАВИЛО СИГНАЛА)|##\s)/); if (cut < 0) return t;
     let h = t.slice(0, cut).replace(/^\s*---\s*$/gm, ' ').replace(/\s+/g, ' ').trim();
+    h = h.replace(/^-{3,}\s*/, '').replace(/\s*-{3,}$/, '');   // 3.19: fences glued to the field line
     if (!/^id:\s/.test(h)) return t;
-    let sig = ''; h = h.replace(/\s*>?\s*(SIGNAL RULE:.*)$/, (m, x) => { sig = '> ' + x.trim() + '\n'; return ''; });
+    let sig = ''; h = h.replace(/\s*>?\s*((?:SIGNAL RULE|ПРАВИЛО СИГНАЛА):.*)$/, (m, x) => { sig = '> ' + x.trim() + '\n'; return ''; });
     h = h.replace(new RegExp('\\s+(?=(?:' + HEAD_KEYS.join('|') + '):\\s)', 'g'), '\n');
     h = h.replace(/^usefulness_roles:\s*(.+)$/m, (m, v) => { const a = v.match(/"[^"]*"/g); return a && !/^\[/.test(v) ? 'usefulness_roles: [' + a.join(', ') + ']' : m; });
     return '---\n' + h + '\n---\n' + sig + t.slice(cut).replace(/^\n+/, '\n');
@@ -322,8 +325,9 @@
     if (/NOT-IN-NOTEBOOK/.test(md) && md.length < 400) return 'нет в блокноте';
     if (/не могу вам ответить|can't answer|cannot answer/i.test(md) && md.length < 600) return 'отказ';
     if (!md.includes(v.yt)) return 'нет id видео';
-    if (!/Essence/i.test(md) || !/Facts and numbers/i.test(md)) return 'нет разделов';
+    if (!/Суть/i.test(md) || !/Факты и числа/i.test(md)) return 'нет разделов';
     if (md.length < 1500) return 'слишком коротко';
+    if ((md.match(/[А-Яа-яЁё]/g) || []).length < 800) return 'не на русском';   // 3.19: the answer is the Russian extract
     return '';
   }
   // 21.11: after saving, the note window opens and the chat field disappears - go back to the chat
@@ -408,11 +412,6 @@
     sb.click(); await sleep(4000);
     return await waitDone(() => { const ms = [...document.querySelectorAll('chat-message')].filter(m => !old.has(m)); return ms.length ? ms[ms.length - 1] : null; });
   }
-  // Owner 2026-11-30: the extract for the repository is English; the NOTE in the notebook is its full Russian translation,
-  // asked in the same chat right after the English answer, so that the Owner can read and use it in this notebook
-  // 30.11 (screenshot): the note is kept, but its name is made up by Google ("Доход на ИИ"); the first line asks for the
-  // video's own title so that the note can be found by it
-  const RU = 'Первой строкой выведи заголовок: «Выжимка: ' + '%T%' + '». Затем переведи свой предыдущий ответ на русский язык целиком, ничего не сокращая и не добавляя: сохрани все разделы, порядок, списки, числа, цены, названия инструментов, промпты и пометки [SIGNAL] и [MAY OUTDATE]. Заголовки разделов тоже переведи. Выведи только перевод.';
   // Owner 30.11: an extract question must see ONE source (the video itself), not the whole section folder (5 were
   // selected). The video's own box is found inside its folder by the title; checked: exactly one source box ticked.
   // Not found: no question at all (Owner 30.11: one video per extract, without exceptions).
@@ -438,24 +437,19 @@
     // Owner 30.11: an extract is made from ONE video only, never from a folder - otherwise no question is asked
     throw new Error('видео не удалось отметить одно (найдено ' + hit.length + ')');
   }
-  async function askExtract(label, v, title, topicRu, onEnglish, ruMin, n) {
+  // 3.19 DEC-338: one question; the Russian answer is checked and stored (onAnswer throws when it is bad or not stored,
+  // then no note is made) and the same answer becomes the video's note
+  async function askExtract(label, v, title, topicRu, onAnswer, n) {
     await untickAll();
     const pk = await pickSource(label, title, n || 99, v.yt); v._sel = pk.how;
     try {
       await clearChat();
-      L(v.yt + ': выбран один источник, вопрос на английском');
-      const en = await sendAndWait(XTPL(v, title, topicRu));
-      const md = liveMd(en); L(v.yt + ': английский ответ ' + md.length + ' знаков за ' + (WAITS[WAITS.length - 1] || '?') + ' с');
-      await onEnglish(md);   // throws when the English extract is bad or not stored: then no note is made
-      await sleep(5000 + Math.random() * 10000);
-      L(v.yt + ': английский записан, прошу перевод');
-      const ru = await sendAndWait(RU.replace('%T%', title.replace(/[«»]/g, '"')));
-      L(v.yt + ': перевод получен за ' + (WAITS[WAITS.length - 1] || '?') + ' с');
-      const rt = ru.innerText.replace(/Сохранить в заметке/g, '');
-      // Owner 30.11: a Russian translation is never shorter than the English text (measured); the share is set in the manifest
-      if ((rt.match(/[А-Яа-яЁё]/g) || []).length < 800 || rt.length < md.length * ruMin) throw new Error('перевод короче английского: ' + rt.length + ' из ' + md.length);
-      ru._en = md.length; ru._ru = rt.length; ru._sel = pk.how;
-      return ru;
+      L(v.yt + ': выбран один источник, вопрос: русская выжимка');
+      const lm = await sendAndWait(XTPL(v, title, topicRu));
+      const md = liveMd(lm); L(v.yt + ': русская выжимка ' + md.length + ' знаков за ' + (WAITS[WAITS.length - 1] || '?') + ' с');
+      await onAnswer(md);
+      lm._ru = md.length; lm._sel = pk.how;
+      return lm;
     } finally { try { await untickAll(); } catch (_) {} }
   }
   async function ghList(dir) {
@@ -588,13 +582,16 @@
     return true;
   }
   // budget: a bounded number of extracts per run and per Baku day; the rest waits for the next check (30 minutes)
-  const X_PER_RUN = 25, X_PER_DAY = 150;   // two questions per video (English + Russian)
+  const X_PER_RUN = 50, X_PER_DAY = 300;   // 3.19: one question per video (DEC-338); Owner 1.12 (DEC-337): as fast as possible
   async function extractNotebook(tp, B, nb, sig, r, rep) {
     // a result with repeats must first be applied by the cloud (the repeats leave the bundle), else a repeat gets an extract
     const applied = new Set(JSON.parse(await gh('registry/notebooklm/applied-userscript-results.json')));
     const wait = [...(tp.wait_applied || []), ...JSON.parse(GM_getValue('posted', '[]'))].filter(f => !applied.has(f));
     if (wait.length) { r.extract_wait = wait; rep.x_more = true; L('выжимки ждут облако: ' + wait.length + ' итог(а) с повторами'); return; }
+    // 3.19: a video is done when its English file (older versions, or translated by the cloud) or its Russian file exists
+    const ruDir = tp.knowledge_ru || ('knowledge-ru/' + String(tp.knowledge || '').split('/').pop());
     const have = await ghList(tp.knowledge); if (!have) { r.errors.push('выжимки: нет ключа GitHub'); return; }
+    for (const y of (await ghList(ruDir)) || []) have.add(y);
     const dw = JSON.parse(GM_getValue('dropWait', '{}')), fails = JSON.parse(GM_getValue('xFails2', '{}'));
     const day = JSON.parse(GM_getValue('xDay', '{}')); if (day.d !== today()) { day.d = today(); day.n = 0; }
     const todo = [];
@@ -638,9 +635,9 @@
         const lm = await askExtract(s.label, v, title, tp.topic_ru || tp.topic, async md => {
           const bad = checkExtract(md, v); if (bad) throw new Error(bad);
           lastName = parseNoteName(md);   // 1.12: missing field is not a failure
-          const ok = await ghPut(tp.knowledge + '/' + v.yt + '.md', md, 'Выжимка видео ' + v.yt + ' (программа в браузере, ' + VER + ', выбрано: ' + (v._sel || '?') + ')');
+          const ok = await ghPut(ruDir + '/' + v.yt + '.md', md, 'Русская выжимка видео ' + v.yt + ' (программа в браузере, ' + VER + ', выбрано: ' + (v._sel || '?') + ')');
           if (!ok) throw new Error('не записалась в хранилище');
-        }, tp.ru_min_ratio || 0.9, s.videos.length);
+        }, s.videos.length);
         // 3.17 Owner 1.12 (no repeats): notes of this video that existed before are removed once the new one is saved
         let oldNotes = []; try { oldNotes = (await notesOf(nb)).filter(x => noteYt(x) === v.yt).map(x => noteId(x, nb)).filter(Boolean); } catch (_) {}
         const sn = await saveNote(lm, v.yt);
@@ -652,7 +649,7 @@
         }
         r.extracted.push(v.yt); madeHere++; if (lastName) wantedRun[v.yt] = lastName;
         if (!sn.ok) throw new Error('заметка не сохранилась (' + sn.how + ')');   // counted as a failure: 2 in a row stop the extracts
-        (r.notes = r.notes || []).push({ yt: v.yt, en: lm._en, ru: lm._ru, note: sn.how, sel: lm._sel });
+        (r.notes = r.notes || []).push({ yt: v.yt, ru: lm._ru, note: sn.how, sel: lm._sel });
         const nm = JSON.parse(GM_getValue('noteMissing', '{}')); delete nm[v.yt]; GM_setValue('noteMissing', JSON.stringify(nm));
         const nd = JSON.parse(GM_getValue('notesDone', '{}')); nd[v.yt] = 1; GM_setValue('notesDone', JSON.stringify(nd));
         rep.x_done++; day.n++; GM_setValue('xDay', JSON.stringify(day)); inRow = 0;
@@ -670,7 +667,7 @@
         try { const ms = document.querySelectorAll('chat-message'), m = ms[ms.length - 1];
           await ghPut('registry/notebooklm/extract-debug/' + v.yt + '.md', '# ' + e.message + '\n\n## md\n\n' + (m ? toMd(m).slice(0, 6000) : '(нет ответа)') + '\n\n## html\n\n```\n' + (m ? m.innerHTML.slice(0, 6000) : '') + '\n```\n', 'Выжимка: разбор сбоя ' + v.yt); } catch (_) {}
         if (++inRow >= 2) { GM_setValue('xHalt', VER); r.errors.push('выжимка: два сбоя подряд — выжимки остановлены до новой версии'); break; }
-        // the English file may already be stored: remember that this video still needs its Russian note
+        // the Russian file may already be stored: remember that this video still needs its note
         const nm = JSON.parse(GM_getValue('noteMissing', '{}')); nm[v.yt] = 1; GM_setValue('noteMissing', JSON.stringify(nm));
         r.errors.push(v.yt + ': выжимка: ' + e.message);
         await backToChat();

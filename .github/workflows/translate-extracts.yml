@@ -1,0 +1,103 @@
+name: Перевод русских выжимок на английский (каждые полчаса)
+
+# Owner 2026-12-01 (DEC-338): NotebookLM is asked ONE question per video and answers with the Russian extract
+# (knowledge-ru/<topic>/<id>.md in the private repository, and the Owner's note). The English library file
+# knowledge/<topic>/<id>.md is translated here by free Gemini (programs/knowledge/translate_ru.py), so the NotebookLM
+# limit is not spent on it. Nothing new to translate = the run ends in a minute.
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "Тема"
+        default: "applications.easy-income"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: translate-extracts
+  cancel-in-progress: false
+
+env:
+  QLOG: ${{ github.workspace }}/trial/results/runlogs/translate-extracts-${{ github.run_number }}.txt
+  TOPIC: ${{ inputs.topic || 'applications.easy-income' }}
+defaults:
+  run:
+    shell: /home/runner/work/_temp/quiet.sh {0}
+
+jobs:
+  run:
+    name: Перевод выжимок
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: m-reqemsal-ai/ii-arhitektor
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+      - name: Тихий запуск (подробности только в закрытом хранилище)
+        shell: bash
+        run: |
+          mkdir -p "$(dirname "$QLOG")"
+          cat > "$RUNNER_TEMP/quiet.sh" <<'QEOF'
+          #!/bin/bash
+          bash --noprofile --norc -eo pipefail "$1" >> "$QLOG" 2>&1
+          rc=$?
+          echo "[шаг завершён, код $rc]" >> "$QLOG"
+          [ $rc -ne 0 ] && echo "Шаг завершился с ошибкой, код $rc (подробности в закрытом хранилище)"
+          exit $rc
+          QEOF
+          chmod +x "$RUNNER_TEMP/quiet.sh"
+      - name: Есть ли что переводить
+        id: todo
+        shell: bash
+        run: |
+          n=$(python3 -I programs/knowledge/translate_ru.py --topic "$TOPIC" --dry | grep -o '[0-9]\+ Russian' | grep -o '[0-9]\+' || echo 0)
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          echo "to translate: $n" >> "$QLOG"
+      - uses: actions/setup-python@v6
+        if: steps.todo.outputs.n != '0'
+        with:
+          python-version: "3.13"
+      - name: Установка
+        if: steps.todo.outputs.n != '0'
+        run: pip install "google-genai==2.28.0"
+      - name: Перевод
+        if: steps.todo.outputs.n != '0'
+        continue-on-error: true
+        timeout-minutes: 40
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
+          GEMINI_API_KEY_4: ${{ secrets.GEMINI_API_KEY_4 }}
+          GEMINI_API_KEY_5: ${{ secrets.GEMINI_API_KEY_5 }}
+          GEMINI_API_KEY_6: ${{ secrets.GEMINI_API_KEY_6 }}
+          GEMINI_API_KEY_7: ${{ secrets.GEMINI_API_KEY_7 }}
+          GEMINI_API_KEY_8: ${{ secrets.GEMINI_API_KEY_8 }}
+          GEMINI_API_KEY_9: ${{ secrets.GEMINI_API_KEY_9 }}
+        run: python3 -u programs/knowledge/translate_ru.py --topic "$TOPIC" --budget-min 35
+      - name: Записать в хранилище
+        if: always() && steps.todo.outputs.n != '0'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A trial/results/runlogs "knowledge/$TOPIC" registry/knowledge/translate-state.json 2>/dev/null || true
+          git diff --cached --quiet && { echo "nothing new"; exit 0; }
+          git commit -q -m "Английские выжимки: перевод русских (запуск ${{ github.run_number }})"
+          pushed=0
+          for i in 1 2 3 4 5; do
+            if git pull --rebase -q origin main && git push -q origin HEAD:main; then pushed=1; break; fi
+            git rebase --abort 2>/dev/null || true
+            sleep $((5 * i))
+          done
+          if [ "$pushed" != 1 ]; then
+            git push -q origin "HEAD:refs/heads/pending-translate-${{ github.run_number }}" || true
+            echo "::error::Results could not be merged into main; saved on branch pending-translate-${{ github.run_number }}"
+            exit 1
+          fi
