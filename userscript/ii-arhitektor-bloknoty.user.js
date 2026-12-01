@@ -59,8 +59,13 @@
     const x = (mt.length < 1500 && LIMIT_RE.exec(mt)) || LIMIT_RE.exec(pop);   // a real extract is long and may name limits
     return x ? x[0].slice(0, 160) : '';
   }
+  // 3.19: a tab opened before an update keeps running the old code; the newest version that started anywhere writes
+  // its number, and an older running copy sees it between steps and reloads (the work continues where it stopped)
+  const verGt = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+  if (verGt(VER, GM_getValue('liveVer', '0'))) GM_setValue('liveVer', VER);
   async function checkHold() {   // between steps: a pause set in any tab or in the repository stops this run
     if (STOP) return true;
+    if (verGt(GM_getValue('liveVer', '0'), VER)) { L('установлена новая версия ' + GM_getValue('liveVer', '') + ' — перезагрузка вкладки'); GM_setValue('lock' + SUF, '{}'); location.reload(); STOP = true; return true; }
     if (GM_getValue('hold', 0) || (RUN_WHY !== 'кнопка' && await remotePause())) { STOP = true; L('пауза: остановлено после текущего шага; запуск — кнопкой «Обновить блокноты»'); }
     return STOP;
   }
