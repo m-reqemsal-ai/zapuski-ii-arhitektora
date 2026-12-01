@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      2.95
+// @version      3.05
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -334,16 +334,23 @@
   const WAITS = [];
   async function waitDone(pick) {
     const t0 = Date.now(); let lm = null, last = null, same = 0;
-    for (let k = 0; k < 300; k++) {   // up to 10 minutes
+    // 1.12 (record of a hang): the tab was hidden, Chrome slowed its timers to about one a minute, and the limit counted
+    // turns, not time - so "10 minutes" grew to hours while the finished answer stood on the page. Now: a time limit,
+    // a finished answer is recognised at once by the follow-up question chips under it, and a log line every 2 minutes.
+    let said = t0, has = false, sug = false;
+    while (Date.now() - t0 < 10 * 60000) {
       await sleep(2000);
       lm = pick(); if (!lm) { same = 0; continue; }
-      const has = /Сохранить в заметке/.test(lm.textContent) || [...lm.querySelectorAll('button,[aria-label]')].some(b => /Сохранить в заметке|Save to note/i.test((b.getAttribute('aria-label') || '') + b.textContent));
-      const tx = lm.textContent.replace(/\d+/g, '').replace(/\s+/g, ' ');
-      if (has && tx.length > 40 && tx === last) { if (++same >= 3) break; } else same = 0;
+      const t = lm.textContent;
+      has = /Сохранить в заметке/.test(t) || [...lm.querySelectorAll('button,[aria-label]')].some(b => /Сохранить в заметке|Save to note/i.test((b.getAttribute('aria-label') || '') + b.textContent));
+      sug = /prompt_suggestion/.test(t);
+      const tx = t.replace(/\d+/g, '').replace(/\s+/g, ' ');
+      if (has && tx.length > 40 && tx === last) { if (++same >= (sug ? 1 : 3)) break; } else same = 0;
       last = tx;
+      if (Date.now() - said > 120000) { said = Date.now(); L('жду ответ ' + Math.round((said - t0) / 1000) + ' с' + (document.hidden ? ', вкладка скрыта' : '') + (has ? ', кнопка заметки есть' : '') + (sug ? ', подсказки есть' : '')); }
     }
     WAITS.push(Math.round((Date.now() - t0) / 1000));
-    if (!lm || same < 3) throw new Error('ответ не дождалась');
+    if (!lm || same < (sug ? 1 : 3)) throw new Error('ответ не дождалась');
     return lm;
   }
   async function sendAndWait(text) {
