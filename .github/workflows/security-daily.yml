@@ -110,6 +110,7 @@ jobs:
           GEMINI_API_KEY_9: ${{ secrets.GEMINI_API_KEY_9 }}
         run: >
           python3 -u programs/sources/digest.py
+          --today "$(TZ=Asia/Baku date +%F)"
           --config registry/security/sources.json
           --items registry/security/source_items.json
           --report registry/security/sources_report.json

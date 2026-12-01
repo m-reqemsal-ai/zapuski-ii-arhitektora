@@ -103,7 +103,8 @@ jobs:
           GEMINI_API_KEY_7: ${{ secrets.GEMINI_API_KEY_7 }}
           GEMINI_API_KEY_8: ${{ secrets.GEMINI_API_KEY_8 }}
           GEMINI_API_KEY_9: ${{ secrets.GEMINI_API_KEY_9 }}
-        run: python3 -u programs/sources/digest.py ${{ github.event.inputs.force_digest == 'yes' && '--force' || '' }}
+        # 1.12: the digest day is the Baku date, like the guard job (a run delayed past Baku midnight made no digest on the 1st)
+        run: python3 -u programs/sources/digest.py --today "$(TZ=Asia/Baku date +%F)" ${{ github.event.inputs.force_digest == 'yes' && '--force' || '' }}
       - name: Подготовка обновления справочника (только подтверждённое)
         if: always()
         run: python3 -u programs/sources/prepare_reference_update.py
