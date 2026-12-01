@@ -309,6 +309,7 @@
       const e = n.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
       t = t.replace(new RegExp('\\n?[ \\t]*(?:#+[ \\t]*)?' + e + '[ \\t]*(?:\\n|(?=[A-ZА-ЯЁ0-9\\-*•]))', 'i'), '\n\n## ' + n + '\n');
     }
+    t = t.replace(/(\S)[ \t]*\n[ \t]*([.,;:])[ \t]*(?=\n|$)/g, '$1$2').replace(/(\S)[ \t]*\n[ \t]*([.,;:]) (?=\S)/g, '$1$2 ');   // 3.19: a citation number was cut, its full stop stood alone
     t = t.replace(/^\s*---\s*\n+/, '---\n').replace(/\n{3,}/g, '\n\n');
     return fixHead(t).trim() + '\n';
   }
