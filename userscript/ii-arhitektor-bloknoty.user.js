@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      3.11
+// @version      3.13
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -37,7 +37,9 @@
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const human = () => sleep(1500 + Math.random() * 2500);
   const today = () => new Date(Date.now() + 4 * 3600e3).toISOString().slice(0, 10);   // Baku date
-  let LOG = [], RUNNING = false, STOP = false;
+  let LOG = [], RUNNING = false, STOP = false, STARTING = false;
+  // 3.13: the lane of this tab ('' = lane 1, '1' = lane 2, ...) and the number of lanes of the running run
+  let SUF = '', LANES = 1;
 
   // ---------- panel ----------
   // Owner 2026-11-30: the panel was hard to read (pale text on white) and in the way. Dark panel, large bright text,
@@ -67,9 +69,14 @@
   document.body.appendChild(box);
   const show = () => { box.querySelector('#iiaLog').textContent = LOG.slice(-25).join('\n'); };
   let LAST = Date.now();   // last sign of life of a run in THIS tab
-  const L = m => { LOG.push(new Date().toTimeString().slice(0, 5) + ' ' + m); if (RUNNING) { LAST = Date.now(); GM_setValue('prog', LAST); GM_setValue('sharedLog', JSON.stringify([VER + (document.hidden ? ', скрытая вкладка' : ', видимая вкладка') + ', открыта ' + new Date(performance.timeOrigin).toTimeString().slice(0, 5)].concat(LOG.slice(-30)))); } show(); console.log('[iia]', m); };
+  const L = m => { LOG.push(new Date().toTimeString().slice(0, 5) + ' ' + m); if (RUNNING) { LAST = Date.now(); GM_setValue('prog' + SUF, LAST); GM_setValue('sharedLog' + SUF, JSON.stringify([VER + (document.hidden ? ', скрытая вкладка' : ', видимая вкладка') + ', открыта ' + new Date(performance.timeOrigin).toTimeString().slice(0, 5)].concat(LOG.slice(-30)))); } show(); console.log('[iia]', m); };
   // 2.81: the log of the running tab is shared, so any other notebook tab shows where the run is (checked as text, without screenshots)
-  const otherLog = () => { try { const a = JSON.parse(GM_getValue('sharedLog', '[]')); return a.length ? 'версия ' + a[0] + ': ' + a.slice(-8).join(' | ') : ''; } catch (_) { return ''; } };
+  const otherLog = () => { try { const out = [];
+    for (const x of ['', '1', '2', '3', '4', '5']) {   // 3.13: every lane that works now (lane 1 always, as before)
+      if (RUNNING && x === SUF) continue;
+      if (x && Date.now() - +GM_getValue('prog' + x, 0) > 20 * 60000) continue;
+      const a = JSON.parse(GM_getValue('sharedLog' + x, '[]')); if (a.length) out.push((x ? 'дорожка ' + (+x + 1) + ', ' : '') + 'версия ' + a[0] + ': ' + a.slice(-8).join(' | '));
+    } return out.join(' ‖ '); } catch (_) { return ''; } };
   box.querySelector('#iiaRun').onclick = () => run('кнопка');
   box.querySelector('#iiaStop').onclick = () => { STOP = true; L('остановка…'); };
   GM_registerMenuCommand('Указать ключ GitHub', () => {
@@ -505,11 +512,37 @@
     }
     L('блокнот ' + r.n + ': названий заметок исправлено ' + count);
   }
-  async function wipeOldNotes(nb, r) {
+  // 3.13 Owner 1.12 (DEC-205): a video that lost a later comparison leaves with its extract. The cloud deletes its files
+  // and lists it in notes-to-delete.json; here its note leaves the notebook (each notebook is looked at once per new id)
+  let LOST = { at: 0, ids: [] };
+  async function dropLostNotes(nb, r) {
+    if (Date.now() - LOST.at > 10 * 60000) {
+      try { LOST = { at: Date.now(), ids: (JSON.parse(await gh('registry/notebooklm/notes-to-delete.json')) || []).map(x => x && x.id).filter(Boolean) }; }
+      catch (_) { LOST = { at: Date.now(), ids: [] }; }   // no file yet: nothing lost
+    }
+    const seen = new Set(JSON.parse(GM_getValue('lostChecked', '{}'))[nb] || []);
+    const fresh = LOST.ids.filter(y => !seen.has(y)); if (!fresh.length) return;
+    const want = new Set(fresh);
+    let notes; try { await openNotebook(nb); notes = await notesOf(nb); } catch (e) { r.errors.push('заметки проигравших видео: не прочитаны: ' + e.message); return; }
+    const hit = notes.filter(x => want.has((/watch\?v=([\w-]{11})/.exec(JSON.stringify(x)) || [])[1]));
+    let gone = 0;
+    for (const x of hit) {
+      const id = (JSON.stringify(x).match(UUID) || [])[0]; if (!id || id === nb) { r.errors.push('заметка проигравшего видео: нет номера'); return; }
+      if (!(await delNote(nb, id, x))) { r.errors.push('заметка проигравшего видео не удалена'); return; }   // tried again next run
+      gone++; L('удалена заметка видео, проигравшего сравнение: ' + gone + ' из ' + hit.length);
+      await sleep(1000 + Math.random() * 2000);
+    }
+    if (gone) r.notes_lost_removed = gone;
+    const c2 = JSON.parse(GM_getValue('lostChecked', '{}')); c2[nb] = [...new Set([...(c2[nb] || []), ...fresh])]; GM_setValue('lostChecked', JSON.stringify(c2));
+  }
+  async function wipeOldNotes(nb, r, have) {
     const done = JSON.parse(GM_getValue('wiped', '{}')); if (done[nb]) return true;
     const first = !Object.keys(done).length;
     let list; try { list = await notesOf(nb); } catch (e) { r.errors.push('старые заметки: не прочитаны: ' + e.message); return false; }
-    const ours = list.filter(x => /Выжимка|SIGNAL|СИГНАЛ|confirmed_on/i.test(JSON.stringify(x)));
+    // 3.13: a note of a video whose extract is already stored by the new program is never wiped (with several tabs a
+    // lost 'wiped' mark must not cost good notes)
+    const ytOf = x => (/watch\?v=([\w-]{11})/.exec(JSON.stringify(x)) || [])[1] || '';
+    const ours = list.filter(x => /Выжимка|SIGNAL|СИГНАЛ|confirmed_on/i.test(JSON.stringify(x)) && !(have && have.has(ytOf(x))));
     let gone = 0, fail = '';
     for (const x of ours) {
       const id = (JSON.stringify(x).match(UUID) || [])[0]; if (!id || id === nb) { fail = 'нет номера заметки'; break; }
@@ -523,7 +556,7 @@
       try { await ghPut('registry/notebooklm/extract-debug/notes-wipe-' + nb.slice(0, 8) + '.json', JSON.stringify({ version: VER, gone, total: ours.length, fail, sample: JSON.stringify(ours[gone] || ours[0]).slice(0, 3000) }, null, 1), 'Заметки: разбор удаления'); } catch (_) {}
       return false;
     }
-    done[nb] = VER; GM_setValue('wiped', JSON.stringify(done));
+    const d2 = JSON.parse(GM_getValue('wiped', '{}')); d2[nb] = VER; GM_setValue('wiped', JSON.stringify(d2));   // fresh read: other tabs write too
     // the progress marks of the old extracts are no longer valid
     if (first) { GM_setValue('notesDone', '{}'); GM_setValue('noteMissing', '{}'); GM_setValue('xFails2', '{}'); }
     L('блокнот ' + r.n + ': старых заметок удалено ' + gone);
@@ -551,11 +584,12 @@
       for (const v of s.videos) if (B._sidOf[v.yt] && (!have.has(v.yt) || nm[v.yt]) && (fails[v.yt] || 0) < 3) todo.push({ s, v });
     }
     GM_setValue('dropWait', JSON.stringify(dw));
+    await dropLostNotes(nb, r);   // 3.13 DEC-205: before new work, the notes of videos that lost a comparison leave
     r.extract_left = todo.length;
     if (!todo.length) return;
     if (GM_getValue('xHalt', '') === VER) { r.errors.push('выжимка: остановлена после сбоев подряд, ждёт новую версию'); return; }
     await openNotebook(nb); L('блокнот ' + r.n + ': выжимки, осталось ' + todo.length);
-    if (!(await wipeOldNotes(nb, r))) return;   // new notes never go on top of mixed ones
+    if (!(await wipeOldNotes(nb, r, have))) return;   // new notes never go on top of mixed ones
     const wantedRun = {}; let madeHere = 0;
     const topicKey = String(tp.knowledge || '').split('/').pop();
     try {   // 1.12: old notes are named once per notebook per program version
@@ -565,7 +599,7 @@
     let inRow = 0;
     let lastName = '';
     for (const { s, v } of todo) {
-      if (STOP || rep.x_done >= X_PER_RUN || day.n >= X_PER_DAY) { rep.x_more = true; break; }
+      if (STOP || rep.x_done >= X_PER_RUN || day.n >= X_PER_DAY * LANES) { rep.x_more = true; break; }
       const title = (B._titles || {})[v.yt] || v.title || v.yt;
       lastName = '';
       try {
@@ -610,26 +644,36 @@
   async function run(why) {
     if (RUNNING) return;
     // one run for the whole browser: several open notebook tabs must not work at the same time
-    const ME = Math.random().toString(36).slice(2), lk = JSON.parse(GM_getValue('lock', '{}'));
+    if (STARTING) return; STARTING = true;   // 3.13: one start at a time in this tab (two timers may fire together)
+    // 3.13 Owner 1.12: several notebooks at once. The manifest field "lanes" (1-6) says how many tabs may work at the
+    // same time; lane k takes the notebooks number k+1, k+1+lanes, ... Lane 1 keeps the old names: one lane works as before.
+    let lanes = 1; try { lanes = Math.max(1, Math.min(6, Math.floor(+JSON.parse(await gh(MANIFEST)).lanes || 1))); } catch (_) {}
+    const ME = Math.random().toString(36).slice(2), sfx = i => (i ? String(i) : '');
     // Owner 30.11: waiting 11 minutes after a page reload is too long. The running tab renews its mark every 20 s and
     // removes it when the page closes, so a mark older than 60 s belongs to a closed page.
     // 30.11: a run in another tab hung for an hour while its mark was still renewed: a mark counts only while that run
     // shows signs of life (any log line of a run) in the last 20 minutes
-    if (lk.id && Date.now() - lk.t < 60000 && Date.now() - +GM_getValue('prog', 0) < 20 * 60000) { L('уже работает в другой вкладке — повтор через 70 секунд; там: ' + otherLog()); setTimeout(tick, 70000); return; }
-    GM_setValue('lock', JSON.stringify({ id: ME, t: Date.now() })); await sleep(3000);
-    if (JSON.parse(GM_getValue('lock', '{}')).id !== ME) { L('уже работает в другой вкладке'); return; }
-    const beat = setInterval(() => GM_setValue('lock', JSON.stringify({ id: ME, t: Date.now() })), 20000);
-    unsafeWindow.addEventListener('pagehide', () => { if (JSON.parse(GM_getValue('lock', '{}')).id === ME) GM_setValue('lock', '{}'); });
+    const busy = i => { const lk = JSON.parse(GM_getValue('lock' + sfx(i), '{}')); return !!(lk.id && Date.now() - lk.t < 60000 && Date.now() - +GM_getValue('prog' + sfx(i), 0) < 20 * 60000); };
+    const pref = +(sessionStorage.getItem('iiaLane') || 0);
+    const k = [pref, ...Array.from({ length: lanes }, (_, i) => i)].find(i => i < lanes && !busy(i));
+    if (k === undefined) { STARTING = false; L('уже работает в другой вкладке — повтор через 70 секунд; там: ' + otherLog()); setTimeout(tick, 70000); return; }
+    const ls = sfx(k);
+    GM_setValue('lock' + ls, JSON.stringify({ id: ME, t: Date.now() })); await sleep(3000 + Math.random() * 2000);
+    if (JSON.parse(GM_getValue('lock' + ls, '{}')).id !== ME) { STARTING = false; L('уже работает в другой вкладке — повтор через 70 секунд'); setTimeout(tick, 70000); return; }
+    SUF = ls; LANES = lanes; sessionStorage.setItem('iiaLane', String(k)); STARTING = false;
+    const beat = setInterval(() => GM_setValue('lock' + ls, JSON.stringify({ id: ME, t: Date.now() })), 20000);
+    unsafeWindow.addEventListener('pagehide', () => { if (JSON.parse(GM_getValue('lock' + ls, '{}')).id === ME) GM_setValue('lock' + ls, '{}'); });
     RUNNING = true; STOP = false; LOG = []; LAST = Date.now(); GM_setValue('prog', LAST);
     const rep = { date: today(), started: new Date().toISOString(), why, version: VER, topics: [], x_done: 0 };
     try {
-      L('Начало (' + why + '), версия ' + VER);
+      L('Начало (' + why + '), версия ' + VER + (LANES > 1 ? ', дорожка ' + (+(SUF || 0) + 1) + ' из ' + LANES : ''));
       const man = JSON.parse(await gh(MANIFEST));
       const sig = JSON.parse(GM_getValue('sig', '{}'));
       for (const tp of man.topics) {
         const ids = JSON.parse(await gh(tp.notebooks)).notebooks;
         for (const n of Object.keys(ids)) {
           if (STOP) break;
+          if (LANES > 1 && Object.keys(ids).indexOf(n) % LANES !== +(SUF || 0)) continue;   // 3.13: another lane's notebook
           const nb = ids[n], B = JSON.parse(await gh(tp.bundles + '/nb' + n + '.json'));
           const r = { topic: tp.topic, n: +n, nb, added: 0, refused: [], compared: [], duplicates: [], extracted: [], errors: [] };
           rep.topics.push(r);
@@ -656,14 +700,14 @@
       }
     } catch (e) { rep.error = String(e); L('ОШИБКА ' + e.message); }
     rep.waits_s = WAITS.slice(-60); rep.finished = new Date().toISOString(); if (STOP) rep.stopped = true;   // a stopped run is not complete
-    GM_setValue('lastRun', rep.date); GM_setValue('lastReport', JSON.stringify(rep));
+    GM_setValue('lastRun', rep.date); GM_setValue('lastReport' + SUF, JSON.stringify(rep));
     try {
       const fn = rep.date + '-' + Date.now() + '.json';
       const ok = await ghPut('registry/notebooklm/userscript-results/' + fn, JSON.stringify(rep, null, 1), 'Блокноты: итог программы в браузере ' + rep.date);
       if (ok && rep.topics.some(t => t.duplicates.length)) { const ps = JSON.parse(GM_getValue('posted', '[]')); ps.push(fn); GM_setValue('posted', JSON.stringify(ps.slice(-50))); }
       L(ok ? 'Итог записан в хранилище' : 'Итог сохранён только в браузере (нет ключа GitHub)');
     } catch (e) { L('Итог не записан: ' + e.message); }
-    clearInterval(beat); GM_setValue('lock', '{}'); RUNNING = false; L('Готово');
+    clearInterval(beat); GM_setValue('lock' + ls, '{}'); RUNNING = false; L('Готово');
   }
 
   // ---------- automatic start: no clock, no fixed hour ----------
@@ -683,13 +727,14 @@
     if (!navigator.onLine) { L('нет интернета — проверка через 30 минут'); return; }
     try {
       const sig = await bundleSig();
-      const lr = JSON.parse(GM_getValue('lastReport', '{}'));
+      const pl = sessionStorage.getItem('iiaLane'), pf = pl && pl !== '0' ? pl : '';   // 3.13: this tab's lane
+      const lr = JSON.parse(GM_getValue('lastReport' + pf, '{}'));
       // a new version of this program runs once at once (30.11: the update came after the last change of the bundles)
-      if (sig !== GM_getValue('doneSig', '') || lr.x_more || lr.version !== VER) {
+      if (sig !== GM_getValue('doneSig' + pf, '') || lr.x_more || lr.version !== VER) {
         await run('авто');
-        const r = JSON.parse(GM_getValue('lastReport', '{}'));
+        const r = JSON.parse(GM_getValue('lastReport' + SUF, '{}'));
         const clean = !r.error && !r.stopped && (r.topics || []).every(t => !t.errors.filter(e => !/выжимка|заметка|связь/.test(e)).length);
-        if (clean) GM_setValue('doneSig', sig);
+        if (clean) GM_setValue('doneSig' + SUF, sig);
         // Owner 30.11: no needless waiting. Extracts left and no error: go on after a short pause like a person
         // (2-4 minutes), not after half an hour; the limits per run and per day stay as they are (a run that did no
         // extract - day limit reached, nothing ready - never starts a quick repeat).
@@ -729,7 +774,7 @@
         last_text_tail: m ? m.textContent.replace(/\s+/g, ' ').slice(-1500) : '(нет ответа)' };
       await Promise.race([ghPut('registry/notebooklm/extract-debug/hung-' + Date.now() + '.json', JSON.stringify(info, null, 1), 'Выжимка: разбор зависания (журнал перед перезагрузкой)'), sleep(30000)]);
     } catch (_) {}
-    GM_setValue('lock', '{}'); location.reload();
+    GM_setValue('lock' + SUF, '{}'); location.reload();
   }, 60000);
   const born = Date.now();
   setInterval(() => { if (!RUNNING && Date.now() - born > 3 * 3600e3) location.reload(); }, 10 * 60000);
