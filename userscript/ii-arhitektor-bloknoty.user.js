@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      3.05
+// @version      3.08
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -216,10 +216,10 @@
     t.dispatchEvent(new Event('input', { bubbles: true })); await sleep(1000);
     const sb = btn(b => /arrow_upward|arrow_forward/.test(b.innerText) && !b.disabled && b.closest('form,.query-box,chat-panel,section'));
     if (!sb) throw new Error('нет кнопки отправки');
-    const before = document.querySelectorAll('chat-message').length;
+    const old = new Set(document.querySelectorAll('chat-message'));
     sb.click(); await sleep(4000);
     // A "stop" button can stay on the page after the answer (found 28.11), so it is not used.
-    let lm = null; try { lm = await waitDone(() => { const ms = document.querySelectorAll('chat-message'); return ms.length > before ? ms[ms.length - 1] : null; }); } catch (_) {}
+    let lm = null; try { lm = await waitDone(() => { const ms = [...document.querySelectorAll('chat-message')].filter(m => !old.has(m)); return ms.length ? ms[ms.length - 1] : null; }); } catch (_) {}
     const rows = lm ? [...lm.querySelectorAll('tr')].map(tr => [...tr.querySelectorAll('td,th')].map(td => td.innerText.replace(/\s+/g, ' ').trim())) : [];
     const c2 = labelBox(label); if (c2 && c2.checked) { c2.click(); await sleep(1500); }
     if (!lm) throw new Error('ответ не дождалась');
@@ -340,6 +340,7 @@
     let said = t0, has = false, sug = false;
     while (Date.now() - t0 < 10 * 60000) {
       await sleep(2000);
+      if (Date.now() - said > 120000) { said = Date.now(); L('жду ответ ' + Math.round((said - t0) / 1000) + ' с' + (document.hidden ? ', вкладка скрыта' : '') + (lm ? (has ? ', кнопка заметки есть' : '') + (sug ? ', подсказки есть' : '') : ', нового ответа нет')); }
       lm = pick(); if (!lm) { same = 0; continue; }
       const t = lm.textContent;
       has = /Сохранить в заметке/.test(t) || [...lm.querySelectorAll('button,[aria-label]')].some(b => /Сохранить в заметке|Save to note/i.test((b.getAttribute('aria-label') || '') + b.textContent));
@@ -347,21 +348,20 @@
       const tx = t.replace(/\d+/g, '').replace(/\s+/g, ' ');
       if (has && tx.length > 40 && tx === last) { if (++same >= (sug ? 1 : 3)) break; } else same = 0;
       last = tx;
-      if (Date.now() - said > 120000) { said = Date.now(); L('жду ответ ' + Math.round((said - t0) / 1000) + ' с' + (document.hidden ? ', вкладка скрыта' : '') + (has ? ', кнопка заметки есть' : '') + (sug ? ', подсказки есть' : '')); }
     }
     WAITS.push(Math.round((Date.now() - t0) / 1000));
     if (!lm || same < (sug ? 1 : 3)) throw new Error('ответ не дождалась');
     return lm;
   }
   async function sendAndWait(text) {
-    const before = document.querySelectorAll('chat-message').length;
+    const old = new Set(document.querySelectorAll('chat-message'));
     const t = chat(); if (!t) throw new Error('нет поля чата'); t.focus();
     Object.getOwnPropertyDescriptor(unsafeWindow.HTMLTextAreaElement.prototype, 'value').set.call(t, text);
     t.dispatchEvent(new Event('input', { bubbles: true })); await sleep(1000);
     const sb = btn(b => /arrow_upward|arrow_forward/.test(b.innerText) && !b.disabled && b.closest('form,.query-box,chat-panel,section'));
     if (!sb) throw new Error('нет кнопки отправки');
     sb.click(); await sleep(4000);
-    return await waitDone(() => { const ms = document.querySelectorAll('chat-message'); return ms.length > before ? ms[ms.length - 1] : null; });
+    return await waitDone(() => { const ms = [...document.querySelectorAll('chat-message')].filter(m => !old.has(m)); return ms.length ? ms[ms.length - 1] : null; });
   }
   // Owner 2026-11-30: the extract for the repository is English; the NOTE in the notebook is its full Russian translation,
   // asked in the same chat right after the English answer, so that the Owner can read and use it in this notebook
