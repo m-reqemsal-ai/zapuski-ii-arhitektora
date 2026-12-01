@@ -13,6 +13,15 @@ on:
       topic:
         description: "Тема"
         default: "applications.easy-income"
+      chain:
+        description: "Первая модель цепочки (f38 — обычная; lite — проба Flash-Lite)"
+        default: "f38"
+      ids:
+        description: "Проба: номера видео через запятую"
+        default: ""
+      trial_out:
+        description: "Проба: папка для переводов (состояние не меняется)"
+        default: ""
 
 permissions:
   contents: read
@@ -24,6 +33,9 @@ concurrency:
 env:
   QLOG: ${{ github.workspace }}/trial/results/runlogs/translate-extracts-${{ github.run_number }}.txt
   TOPIC: ${{ inputs.topic || 'applications.easy-income' }}
+  CHAIN: ${{ inputs.chain || 'f38' }}
+  IDS: ${{ inputs.ids || '' }}
+  TRIAL_OUT: ${{ inputs.trial_out || '' }}
 defaults:
   run:
     shell: /home/runner/work/_temp/quiet.sh {0}
@@ -56,7 +68,7 @@ jobs:
         id: todo
         shell: bash
         run: |
-          n=$(python3 -I programs/knowledge/translate_ru.py --topic "$TOPIC" --dry | grep -o '[0-9]\+ Russian' | grep -o '[0-9]\+' || echo 0)
+          n=$(python3 -I programs/knowledge/translate_ru.py --topic "$TOPIC" --dry --ids "$IDS" --trial-out "$TRIAL_OUT" | grep -o '[0-9]\+ Russian' | grep -o '[0-9]\+' || echo 0)
           echo "n=$n" >> "$GITHUB_OUTPUT"
           echo "to translate: $n" >> "$QLOG"
       - uses: actions/setup-python@v6
@@ -80,7 +92,7 @@ jobs:
           GEMINI_API_KEY_7: ${{ secrets.GEMINI_API_KEY_7 }}
           GEMINI_API_KEY_8: ${{ secrets.GEMINI_API_KEY_8 }}
           GEMINI_API_KEY_9: ${{ secrets.GEMINI_API_KEY_9 }}
-        run: python3 -u programs/knowledge/translate_ru.py --topic "$TOPIC" --budget-min 35
+        run: python3 -u programs/knowledge/translate_ru.py --topic "$TOPIC" --budget-min 35 --chain "$CHAIN" --ids "$IDS" --trial-out "$TRIAL_OUT"
       - name: Записать в хранилище
         if: always() && steps.todo.outputs.n != '0'
         shell: bash
@@ -88,6 +100,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A trial/results/runlogs "knowledge/$TOPIC" registry/knowledge/translate-state.json 2>/dev/null || true
+          [ -n "$TRIAL_OUT" ] && git add -A "$TRIAL_OUT" 2>/dev/null || true
           git diff --cached --quiet && { echo "nothing new"; exit 0; }
           git commit -q -m "Английские выжимки: перевод русских (запуск ${{ github.run_number }})"
           pushed=0
