@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      3.08
+// @version      3.11
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -231,7 +231,7 @@
   // One question per video, so that one answer = one note (DEC-316: one note per video, notes only for the Owner).
   // Only the video's section folder is selected (notes are never selected), the chat is cleared before each question.
   const XTPL = (v, title, topicRu) => 'Task: write a maximum-detail extract in English of ONE source of this notebook: the source titled exactly "' + title + '" (YouTube video id ' + v.yt + '). Use only this source; do not mix in other sources. Zero filler; keep every nuance, number, tool, price, prompt, setting and step. A fact taken only from a video is a SIGNAL: mark it [SIGNAL]; mark facts that may age [MAY OUTDATE]. If this source is not among the selected sources, answer only the word NOT-IN-NOTEBOOK.\n' +
-    'Format: start with YAML front matter between two lines "---" with fields id: "' + v.yt + '", title (exact), channel, published (YYYY-MM-DD), confirmed_on: "' + today() + '", topic: "' + topicRu + '", usefulness_roles (list), ai_in_video (yes|no), taken_from: "' + (v.kind === 'text' ? 'screen' : 'speech') + '", shelf_life (evergreen|months|weeks), status: "current"; then the line "> SIGNAL RULE: A fact taken only from a video is a SIGNAL, not a confirmed fact."; then sections in exactly this order, each as a heading: ## Essence; ## Facts and numbers; ## Tools and models; ## Step-by-step; ## Prompts, settings, code from screen; ## Limits and errors; ## Service ideas - WORLD MARKET (a separate line starting "AZ note:" only if directly relevant to Azerbaijan); ## What to verify in practice.';
+    'Format: start with YAML front matter between two lines "---" with fields id: "' + v.yt + '", title (exact), channel, published (YYYY-MM-DD), confirmed_on: "' + today() + '", topic: "' + topicRu + '", usefulness_roles (list), ai_in_video (yes|no), taken_from: "' + (v.kind === 'text' ? 'screen' : 'speech') + '", shelf_life (evergreen|months|weeks), status: "current", note_name_ru (a RUSSIAN name of this video\'s note, at most 70 characters, unique among all videos: name the concrete platform/tool, the method and, if present, the result or number, e.g. \"Etsy: ИИ-раскраски через Printify, 1000 $ в месяц\"; never generic phrases like \"Заработок на ИИ\" or \"ИИ-бизнес\"); then the line "> SIGNAL RULE: A fact taken only from a video is a SIGNAL, not a confirmed fact."; then sections in exactly this order, each as a heading: ## Essence; ## Facts and numbers; ## Tools and models; ## Step-by-step; ## Prompts, settings, code from screen; ## Limits and errors; ## Service ideas - WORLD MARKET (a separate line starting "AZ note:" only if directly relevant to Azerbaijan); ## What to verify in practice.';
   // the answer as markdown: headings, lists and tables survive (innerText would lose the "##" marks)
   function toMd(node) {
     const c = node.cloneNode(true); c.querySelectorAll('button,mat-icon,.citation-marker,sup').forEach(x => x.remove());
@@ -271,7 +271,20 @@
       t = t.replace(new RegExp('\\n?[ \\t]*(?:#+[ \\t]*)?' + e + '[ \\t]*(?:\\n|(?=[A-Z0-9\\-*•]))', 'i'), '\n\n## ' + n + '\n');
     }
     t = t.replace(/^\s*---\s*\n+/, '---\n').replace(/\n{3,}/g, '\n\n');
-    return t.trim() + '\n';
+    return fixHead(t).trim() + '\n';
+  }
+  // 1.12: stored extracts began with the page's "Thoughts / expand_more" header and the front matter came as one line
+  // without "---" (the page renders it as a paragraph). Drop the header and rebuild the front matter field by field.
+  const HEAD_KEYS = ['id', 'title', 'channel', 'published', 'confirmed_on', 'topic', 'usefulness_roles', 'ai_in_video', 'taken_from', 'shelf_life', 'status', 'note_name_ru'];
+  function fixHead(t) {
+    t = t.replace(/^\s*(?:Thoughts|Мысли|Размышления)\s*\n(?:[^\n]*\n){0,80}?\s*expand_(?:more|less)\s*\n/, '').replace(/^(?:\s*(?:Thoughts|Мысли|Размышления|expand_more|expand_less)\s*\n)+/, '');
+    const cut = t.search(/\n\s*(?:>\s*SIGNAL RULE|##\s)/); if (cut < 0) return t;
+    let h = t.slice(0, cut).replace(/^\s*---\s*$/gm, ' ').replace(/\s+/g, ' ').trim();
+    if (!/^id:\s/.test(h)) return t;
+    let sig = ''; h = h.replace(/\s*>?\s*(SIGNAL RULE:.*)$/, (m, x) => { sig = '> ' + x.trim() + '\n'; return ''; });
+    h = h.replace(new RegExp('\\s+(?=(?:' + HEAD_KEYS.join('|') + '):\\s)', 'g'), '\n');
+    h = h.replace(/^usefulness_roles:\s*(.+)$/m, (m, v) => { const a = v.match(/"[^"]*"/g); return a && !/^\[/.test(v) ? 'usefulness_roles: [' + a.join(', ') + ']' : m; });
+    return '---\n' + h + '\n---\n' + sig + t.slice(cut).replace(/^\n+/, '\n');
   }
   function checkExtract(md, v) {
     if (/NOT-IN-NOTEBOOK/.test(md) && md.length < 400) return 'нет в блокноте';
@@ -451,6 +464,47 @@
     for (let i = 0; i < 10; i++) { await sleep(700); const d = document.querySelector('mat-dialog-container'); const ok = d && [...d.querySelectorAll('button')].find(b => /^\s*Удалить\s*$/.test(b.innerText)); if (ok) { ok.click(); break; } }
     return (await less()) ? 'страница: Ещё → Удалить заметку' : '';
   }
+  // 1.12 Owner: every note needs a clear UNIQUE name (Google invents repeats like "Заработок на ИИ").
+  // Names come from the names file in the private repo and from note_name_ru of this run's extracts; a failure here never stops extracts.
+  const parseNoteName = md => { const m = /^note_name_ru:\s*(?:"([^"\n]+)"|'([^'\n]+)'|([^\n]+))\s*$/m.exec(md || ''); const t = m && (m[1] || m[2] || m[3] || '').trim(); return t ? t.slice(0, 70) : ''; };
+  let NAMES_FILE = {};   // topic file cache: read once per run
+  const namesFileLoaded = {};
+  async function loadNamesFile(topic) {
+    if (namesFileLoaded[topic]) return NAMES_FILE[topic] || {};
+    namesFileLoaded[topic] = 1; NAMES_FILE[topic] = {};
+    try { NAMES_FILE[topic] = JSON.parse(await gh('registry/notebooklm/note-names/' + topic + '.json')) || {}; }
+    catch (_) { /* gh throws 'GitHub 404 ...' when the file does not exist: treat as empty */ }
+    return NAMES_FILE[topic];
+  }
+  async function nameNotes(nb, r, wanted) {
+    const notes = await notesOf(nb), items = [];
+    for (const e of notes) {
+      const txt = String((e[1] && e[1][1]) || ''), cur = String((e[1] && e[1][4]) || '');
+      const m = /watch\?v=([\w-]{11})/.exec(txt) || /id: "([\w-]{11})"/.exec(txt); if (!m) continue;
+      const ch = (/^channel:\s*"?([^"\n]+?)"?\s*$/m.exec(txt) || /Выжимка:[^\n]*? · ([^·\n]+?) · https?:/.exec(txt) || [])[1] || '';
+      items.push({ id: e[0], yt: m[1], cur: cur.trim(), ch: ch.trim() });
+    }
+    const key = s => s.trim().toLowerCase(), taken = new Map();   // name -> yt that holds it
+    const final = {};
+    for (const it of items) {   // notes without a wish keep their name and reserve it
+      if (!wanted[it.yt]) { final[it.yt] = it.cur; if (it.cur) taken.set(key(it.cur), it.yt); }
+    }
+    for (const it of items) {
+      const w = wanted[it.yt]; if (!w) continue;
+      let name = String(w).trim();
+      if (taken.has(key(name)) && taken.get(key(name)) !== it.yt && it.ch) name += ' · ' + it.ch;
+      if (taken.has(key(name)) && taken.get(key(name)) !== it.yt) name += ' · ' + it.yt;
+      final[it.yt] = name; taken.set(key(name), it.yt);
+    }
+    let count = 0;
+    for (const it of items) {
+      const name = final[it.yt]; if (!name || name === it.cur) continue;
+      try { await rpc('cYAfTb', [nb, it.id, [[[null, name, [], 0, null, 1]]], CTX]); count++; r.notes_renamed = (r.notes_renamed || 0) + 1; }
+      catch (e) { r.errors.push('название заметки: ' + it.yt + ': ' + e.message); }
+      await sleep(1500 + Math.random() * 2000);
+    }
+    L('блокнот ' + r.n + ': названий заметок исправлено ' + count);
+  }
   async function wipeOldNotes(nb, r) {
     const done = JSON.parse(GM_getValue('wiped', '{}')); if (done[nb]) return true;
     const first = !Object.keys(done).length;
@@ -502,18 +556,27 @@
     if (GM_getValue('xHalt', '') === VER) { r.errors.push('выжимка: остановлена после сбоев подряд, ждёт новую версию'); return; }
     await openNotebook(nb); L('блокнот ' + r.n + ': выжимки, осталось ' + todo.length);
     if (!(await wipeOldNotes(nb, r))) return;   // new notes never go on top of mixed ones
+    const wantedRun = {}; let madeHere = 0;
+    const topicKey = String(tp.knowledge || '').split('/').pop();
+    try {   // 1.12: old notes are named once per notebook per program version
+      const named = JSON.parse(GM_getValue('named', '{}'));
+      if (named[nb] !== VER) { await nameNotes(nb, r, await loadNamesFile(topicKey)); named[nb] = VER; GM_setValue('named', JSON.stringify(named)); }
+    } catch (e) { r.errors.push('название заметки: ' + e.message); }
     let inRow = 0;
+    let lastName = '';
     for (const { s, v } of todo) {
       if (STOP || rep.x_done >= X_PER_RUN || day.n >= X_PER_DAY) { rep.x_more = true; break; }
       const title = (B._titles || {})[v.yt] || v.title || v.yt;
+      lastName = '';
       try {
         const lm = await askExtract(s.label, v, title, tp.topic_ru || tp.topic, async md => {
           const bad = checkExtract(md, v); if (bad) throw new Error(bad);
+          lastName = parseNoteName(md);   // 1.12: missing field is not a failure
           const ok = await ghPut(tp.knowledge + '/' + v.yt + '.md', md, 'Выжимка видео ' + v.yt + ' (программа в браузере, ' + VER + ', выбрано: ' + (v._sel || '?') + ')');
           if (!ok) throw new Error('не записалась в хранилище');
         }, tp.ru_min_ratio || 0.9, s.videos.length);
         const sn = await saveNote(lm, v.yt);
-        r.extracted.push(v.yt);
+        r.extracted.push(v.yt); madeHere++; if (lastName) wantedRun[v.yt] = lastName;
         if (!sn.ok) throw new Error('заметка не сохранилась (' + sn.how + ')');   // counted as a failure: 2 in a row stop the extracts
         (r.notes = r.notes || []).push({ yt: v.yt, en: lm._en, ru: lm._ru, note: sn.how, sel: lm._sel });
         const nm = JSON.parse(GM_getValue('noteMissing', '{}')); delete nm[v.yt]; GM_setValue('noteMissing', JSON.stringify(nm));
@@ -536,8 +599,9 @@
         r.errors.push(v.yt + ': выжимка: ' + e.message);
         await backToChat();
       }
-      await sleep(20000 + Math.random() * 40000);   // pause like a person between questions
+      await sleep(20000 + Math.random() * 30000);   // 1.12 Owner: 20-50 s between videos
     }
+    if (madeHere) { try { await nameNotes(nb, r, Object.assign({}, await loadNamesFile(topicKey), wantedRun)); } catch (e) { r.errors.push('название заметки: ' + e.message); } }
     r.extract_left = todo.length - r.extracted.length;
     if (r.extract_left > 0) rep.x_more = true;
   }
