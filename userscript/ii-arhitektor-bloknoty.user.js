@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      3.16
+// @version      3.17
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -50,6 +50,9 @@
   // 3.16 Owner 1.12: work as fast as possible even when the NotebookLM limit runs out; then wait for its reset. A limit
   // answer is never the video's fault: no failed try, no halt - the run stops and the next check (30 min) tries again.
   const LIMIT_RE = /(достигл\w*|исчерпа\w*|превыш\w*|reached|exceeded|hit)[^\n]{0,60}(лимит\w*|limit\w*)|(лимит\w*|limit\w*)[^\n]{0,40}(исчерпа\w*|достигнут\w*|reached|exceeded)/i;
+  // 3.17: the video id of a note entry (the note text carries the video link or the id field)
+  const noteYt = x => { const t = JSON.stringify(x); return (/watch\?v=([\w-]{11})/.exec(t) || /id: \\"([\w-]{11})\\"/.exec(t) || [])[1] || ''; };
+  const noteId = (x, nb) => { const id = (JSON.stringify(x).match(UUID) || [])[0]; return id && id !== nb ? id : ''; };
   function limitText() {
     const ms = document.querySelectorAll('chat-message'), m = ms[ms.length - 1], mt = m ? m.innerText : '';
     const pop = [...document.querySelectorAll('.mat-mdc-snack-bar-label,simple-snack-bar,[role=alert],mat-dialog-container')].map(e => e.innerText).join('\n');
@@ -607,6 +610,13 @@
     }
     GM_setValue('dropWait', JSON.stringify(dw));
     await dropLostNotes(nb, r);   // 3.13 DEC-205: before new work, the notes of videos that lost a comparison leave
+    // 3.17: a video whose English file is stored but whose note is missing (page reloaded between the two steps) is done again
+    try {
+      await openNotebook(nb);
+      const withNote = new Set((await notesOf(nb)).map(noteYt).filter(Boolean)), inTodo = new Set(todo.map(t => t.v.yt));
+      for (const s of B.sections) for (const v of s.videos)
+        if (B._sidOf[v.yt] && have.has(v.yt) && !withNote.has(v.yt) && !inTodo.has(v.yt) && (fails[v.yt] || 0) < 3) { todo.push({ s, v }); inTodo.add(v.yt); r.note_redo = (r.note_redo || 0) + 1; }
+    } catch (e) { r.errors.push('заметки: список не прочитан: ' + e.message); }
     r.extract_left = todo.length;
     if (!todo.length) return;
     if (GM_getValue('xHalt', '') === VER) { r.errors.push('выжимка: остановлена после сбоев подряд, ждёт новую версию'); return; }
@@ -631,7 +641,15 @@
           const ok = await ghPut(tp.knowledge + '/' + v.yt + '.md', md, 'Выжимка видео ' + v.yt + ' (программа в браузере, ' + VER + ', выбрано: ' + (v._sel || '?') + ')');
           if (!ok) throw new Error('не записалась в хранилище');
         }, tp.ru_min_ratio || 0.9, s.videos.length);
+        // 3.17 Owner 1.12 (no repeats): notes of this video that existed before are removed once the new one is saved
+        let oldNotes = []; try { oldNotes = (await notesOf(nb)).filter(x => noteYt(x) === v.yt).map(x => noteId(x, nb)).filter(Boolean); } catch (_) {}
         const sn = await saveNote(lm, v.yt);
+        if (sn.ok && oldNotes.length) {
+          try { for (const x of await notesOf(nb)) { const id = noteId(x, nb); if (!oldNotes.includes(id)) continue;
+            const how = await delNote(nb, id, x); L(v.yt + ': ' + (how ? 'прежняя заметка этого видео удалена' : 'прежняя заметка не удалилась'));
+            if (!how) r.errors.push(v.yt + ': заметка: прежняя не удалилась'); else r.notes_replaced = (r.notes_replaced || 0) + 1; } }
+          catch (e) { r.errors.push(v.yt + ': заметка: прежняя не проверена: ' + e.message); }
+        }
         r.extracted.push(v.yt); madeHere++; if (lastName) wantedRun[v.yt] = lastName;
         if (!sn.ok) throw new Error('заметка не сохранилась (' + sn.how + ')');   // counted as a failure: 2 in a row stop the extracts
         (r.notes = r.notes || []).push({ yt: v.yt, en: lm._en, ru: lm._ru, note: sn.how, sel: lm._sel });
