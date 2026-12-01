@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      3.13
+// @version      3.14
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -39,7 +39,19 @@
   const today = () => new Date(Date.now() + 4 * 3600e3).toISOString().slice(0, 10);   // Baku date
   let LOG = [], RUNNING = false, STOP = false, STARTING = false;
   // 3.13: the lane of this tab ('' = lane 1, '1' = lane 2, ...) and the number of lanes of the running run
-  let SUF = '', LANES = 1;
+  let SUF = '', LANES = 1, RUN_WHY = '';
+  // 3.14: Claude can pause the program from the repository (manifest "pause": true) without reaching the tab;
+  // a run started by the button ignores that pause
+  let PZ = { at: 0, on: false };
+  async function remotePause() {
+    if (Date.now() - PZ.at > 60000) { try { PZ = { at: Date.now(), on: !!JSON.parse(await gh(MANIFEST)).pause }; } catch (_) { PZ.at = Date.now(); } }
+    return PZ.on;
+  }
+  async function checkHold() {   // between steps: a pause set in any tab or in the repository stops this run
+    if (STOP) return true;
+    if (GM_getValue('hold', 0) || (RUN_WHY !== 'кнопка' && await remotePause())) { STOP = true; L('пауза: остановлено после текущего шага; запуск — кнопкой «Обновить блокноты»'); }
+    return STOP;
+  }
 
   // ---------- panel ----------
   // Owner 2026-11-30: the panel was hard to read (pale text on white) and in the way. Dark panel, large bright text,
@@ -77,8 +89,9 @@
       if (x && Date.now() - +GM_getValue('prog' + x, 0) > 20 * 60000) continue;
       const a = JSON.parse(GM_getValue('sharedLog' + x, '[]')); if (a.length) out.push((x ? 'дорожка ' + (+x + 1) + ', ' : '') + 'версия ' + a[0] + ': ' + a.slice(-8).join(' | '));
     } return out.join(' ‖ '); } catch (_) { return ''; } };
-  box.querySelector('#iiaRun').onclick = () => run('кнопка');
-  box.querySelector('#iiaStop').onclick = () => { STOP = true; L('остановка…'); };
+  // 3.14 Owner 1.12: «Стоп» in ANY tab is a pause for every tab (also after a reload) until «Обновить блокноты»
+  box.querySelector('#iiaRun').onclick = () => { GM_setValue('hold', 0); L('пауза снята'); run('кнопка'); };
+  box.querySelector('#iiaStop').onclick = () => { STOP = true; GM_setValue('hold', 1); L('остановка… пауза до нажатия «Обновить блокноты»'); };
   GM_registerMenuCommand('Указать ключ GitHub', () => {
     const k = prompt('Ключ GitHub (fine-grained, хранилище ii-arhitektor, Contents: read and write). Пусто — убрать ключ.', '');
     if (k !== null) { GM_setValue('ghKey', k.trim()); alert(k.trim() ? 'Ключ сохранён.' : 'Ключ убран.'); }
@@ -599,7 +612,7 @@
     let inRow = 0;
     let lastName = '';
     for (const { s, v } of todo) {
-      if (STOP || rep.x_done >= X_PER_RUN || day.n >= X_PER_DAY * LANES) { rep.x_more = true; break; }
+      if ((await checkHold()) || rep.x_done >= X_PER_RUN || day.n >= X_PER_DAY * LANES) { rep.x_more = true; break; }
       const title = (B._titles || {})[v.yt] || v.title || v.yt;
       lastName = '';
       try {
@@ -647,7 +660,8 @@
     if (STARTING) return; STARTING = true;   // 3.13: one start at a time in this tab (two timers may fire together)
     // 3.13 Owner 1.12: several notebooks at once. The manifest field "lanes" (1-6) says how many tabs may work at the
     // same time; lane k takes the notebooks number k+1, k+1+lanes, ... Lane 1 keeps the old names: one lane works as before.
-    let lanes = 1; try { lanes = Math.max(1, Math.min(6, Math.floor(+JSON.parse(await gh(MANIFEST)).lanes || 1))); } catch (_) {}
+    let lanes = 1, mpause = false; try { const mf = JSON.parse(await gh(MANIFEST)); lanes = Math.max(1, Math.min(6, Math.floor(+mf.lanes || 1))); mpause = !!mf.pause; } catch (_) {}
+    if (why !== 'кнопка' && (GM_getValue('hold', 0) || mpause)) { STARTING = false; L('пауза (' + (mpause ? 'из хранилища' : 'нажат «Стоп»') + ') — запуск кнопкой «Обновить блокноты»'); return; }
     const ME = Math.random().toString(36).slice(2), sfx = i => (i ? String(i) : '');
     // Owner 30.11: waiting 11 minutes after a page reload is too long. The running tab renews its mark every 20 s and
     // removes it when the page closes, so a mark older than 60 s belongs to a closed page.
@@ -660,7 +674,7 @@
     const ls = sfx(k);
     GM_setValue('lock' + ls, JSON.stringify({ id: ME, t: Date.now() })); await sleep(3000 + Math.random() * 2000);
     if (JSON.parse(GM_getValue('lock' + ls, '{}')).id !== ME) { STARTING = false; L('уже работает в другой вкладке — повтор через 70 секунд'); setTimeout(tick, 70000); return; }
-    SUF = ls; LANES = lanes; sessionStorage.setItem('iiaLane', String(k)); STARTING = false;
+    SUF = ls; LANES = lanes; RUN_WHY = why; sessionStorage.setItem('iiaLane', String(k)); STARTING = false;
     const beat = setInterval(() => GM_setValue('lock' + ls, JSON.stringify({ id: ME, t: Date.now() })), 20000);
     unsafeWindow.addEventListener('pagehide', () => { if (JSON.parse(GM_getValue('lock' + ls, '{}')).id === ME) GM_setValue('lock' + ls, '{}'); });
     RUNNING = true; STOP = false; LOG = []; LAST = Date.now(); GM_setValue('prog', LAST);
@@ -672,7 +686,7 @@
       for (const tp of man.topics) {
         const ids = JSON.parse(await gh(tp.notebooks)).notebooks;
         for (const n of Object.keys(ids)) {
-          if (STOP) break;
+          if (await checkHold()) break;
           if (LANES > 1 && Object.keys(ids).indexOf(n) % LANES !== +(SUF || 0)) continue;   // 3.13: another lane's notebook
           const nb = ids[n], B = JSON.parse(await gh(tp.bundles + '/nb' + n + '.json'));
           const r = { topic: tp.topic, n: +n, nb, added: 0, refused: [], compared: [], duplicates: [], extracted: [], errors: [] };
@@ -687,7 +701,7 @@
             return fresh && ids.split(',').length >= 2 && sig[nb + '|' + s.label] !== m; });
           if (todo.length) { await openNotebook(nb); L('блокнот ' + n + ': сравнение разделов ' + todo.length); }
           for (const s of todo) {
-            if (STOP) break;
+            if (await checkHold()) break;
             try { const d = await ask(s.label); r.compared.push(s.label); L('сравнён раздел ' + r.compared.length + ' из ' + todo.length); d.forEach(x => r.duplicates.push({ label: s.label, drop: x[0], keep: x[2] || '', why: x[3] || '' })); sig[nb + '|' + s.label] = s._m; GM_setValue('sig', JSON.stringify(sig));
               // a found repeat waits for the cloud to drop it: the section is not extracted until its members change
               if (d.length) { const dw = JSON.parse(GM_getValue('dropWait', '{}')); dw[nb + '|' + s.label] = s._m.replace(/^r\d+#/, ''); GM_setValue('dropWait', JSON.stringify(dw)); } }
@@ -724,6 +738,7 @@
   }
   async function tick() {
     if (RUNNING) return;
+    if (GM_getValue('hold', 0)) return;   // 3.14: paused by «Стоп» until «Обновить блокноты»
     if (!navigator.onLine) { L('нет интернета — проверка через 30 минут'); return; }
     try {
       const sig = await bundleSig();
