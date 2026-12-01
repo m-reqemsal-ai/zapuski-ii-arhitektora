@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      3.14
+// @version      3.16
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео (на английском в хранилище, русский перевод одной заметкой на видео) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -46,6 +46,15 @@
   async function remotePause() {
     if (Date.now() - PZ.at > 60000) { try { PZ = { at: Date.now(), on: !!JSON.parse(await gh(MANIFEST)).pause }; } catch (_) { PZ.at = Date.now(); } }
     return PZ.on;
+  }
+  // 3.16 Owner 1.12: work as fast as possible even when the NotebookLM limit runs out; then wait for its reset. A limit
+  // answer is never the video's fault: no failed try, no halt - the run stops and the next check (30 min) tries again.
+  const LIMIT_RE = /(достигл\w*|исчерпа\w*|превыш\w*|reached|exceeded|hit)[^\n]{0,60}(лимит\w*|limit\w*)|(лимит\w*|limit\w*)[^\n]{0,40}(исчерпа\w*|достигнут\w*|reached|exceeded)/i;
+  function limitText() {
+    const ms = document.querySelectorAll('chat-message'), m = ms[ms.length - 1], mt = m ? m.innerText : '';
+    const pop = [...document.querySelectorAll('.mat-mdc-snack-bar-label,simple-snack-bar,[role=alert],mat-dialog-container')].map(e => e.innerText).join('\n');
+    const x = (mt.length < 1500 && LIMIT_RE.exec(mt)) || LIMIT_RE.exec(pop);   // a real extract is long and may name limits
+    return x ? x[0].slice(0, 160) : '';
   }
   async function checkHold() {   // between steps: a pause set in any tab or in the repository stops this run
     if (STOP) return true;
@@ -633,6 +642,8 @@
       } catch (e) {
         // Owner 2026-11-30: the internet went off and on. A lost connection is not the video's fault: no failed try is
         // counted, the run stops and the next check (30 minutes) continues from the same video.
+        const lim = limitText();
+        if (lim) { r.errors.push(v.yt + ': связь: лимит NotebookLM: ' + lim); rep.x_more = true; rep.limit = lim; L('лимит NotebookLM — жду обнуления, видео не считается неудачным'); await backToChat(); break; }
         if (!navigator.onLine || /сеть|время|GitHub|нет ответа|не записалась|ответ не дождалась|страница:/.test(e.message)) {
           r.errors.push(v.yt + ': связь: ' + e.message); rep.x_more = true; await backToChat(); break;
         }
