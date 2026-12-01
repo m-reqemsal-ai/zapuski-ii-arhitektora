@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ИИ-архитектор: конечные блокноты
 // @namespace    m-reqemsal-ai/ii-arhitektor
-// @version      3.19
+// @version      3.22
 // @description  Без Claude: каждые 30 минут смотрит, появились ли в хранилище новые выжимки; если да — кладёт их в конечные блокноты по папкам, сравнивает видео внутри разделов, затем снимает выжимку каждого видео одним вопросом сразу на русском (файл в хранилище и одна заметка на видео; английский файл делает облако) и пишет итог в хранилище (DEC-316, DEC-329, DEC-331, DEC-333).
 // @match        https://notebook.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -304,7 +304,8 @@
   // line break) is cleaner; the known section names are then put on their own lines as "##" headings.
   const SECTIONS = ['Суть', 'Факты и числа', 'Инструменты и модели', 'Пошагово', 'Промпты, настройки, код с экрана', 'Ограничения и ошибки', 'Идеи услуг — МИРОВОЙ РЫНОК', 'Что проверить на практике'];   // 3.19: Russian extract
   function liveMd(lm) {
-    let t = lm.innerText.replace(/\n[ \t]*more_horiz[ \t]*\n(?=[.,;:!?)])/g, '').split('\n').filter(x => !/^\s*(Сохранить в заметке|content_copy|thumb_up|thumb_down|more_vert|more_horiz|keep|bookmark|\d{1,3})\s*$/.test(x)).join('\n');
+    // 3.22: the notebook's follow-up offer (💡) and suggested questions after the answer are not part of the extract
+    let t = lm.innerText.split(/\n[ \t]*(?:💡[^\n]*\n[ \t]*)?keep_pin[ \t]*\n/)[0].replace(/\n[ \t]*more_horiz[ \t]*\n(?=[.,;:!?)])/g, '').split('\n').filter(x => !/^\s*(Сохранить в заметке|content_copy|thumb_up|thumb_down|more_vert|more_horiz|keep|bookmark|\d{1,3})\s*$/.test(x)).join('\n');
     for (const n of SECTIONS) {
       const e = n.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
       t = t.replace(new RegExp('\\n?[ \\t]*(?:#+[ \\t]*)?' + e + '[ \\t]*(?:\\n|(?=[A-ZА-ЯЁ0-9\\-*•]))', 'i'), '\n\n## ' + n + '\n');
@@ -431,7 +432,9 @@
     const want = norm(title.split(' · ')[0]).slice(0, 40);
     const boxes = [...p.querySelectorAll('input[type=checkbox]')].slice(1);   // the first box is the folder's own
     const rowOf = b => { let e = b; while (e.parentElement && e.parentElement !== p && e.parentElement.querySelectorAll('input[type=checkbox]').length === 1) e = e.parentElement; return e; };
-    const hit = boxes.filter(b => norm(rowOf(b).textContent + ' ' + (b.getAttribute('aria-label') || '')).includes(want));
+    let hit = boxes.filter(b => norm(rowOf(b).textContent + ' ' + (b.getAttribute('aria-label') || '')).includes(want));
+    // 3.22 (1.12: two videos without a source title, "found 0" halted the extracts): look for the video id in the row
+    if (hit.length !== 1) { const byId = boxes.filter(b => rowOf(b).outerHTML.includes(yt)); if (byId.length === 1) hit = byId; }
     if (hit.length === 1) {
       if (!hit[0].checked) { hit[0].click(); await sleep(2000); }
       const on = tickedItems();
@@ -635,7 +638,7 @@
     let lastName = '';
     for (const { s, v } of todo) {
       if ((await checkHold()) || rep.x_done >= X_PER_RUN || day.n >= X_PER_DAY * LANES) { rep.x_more = true; break; }
-      const title = (B._titles || {})[v.yt] || v.title || v.yt;
+      const title = (B._titles || {})[v.yt] || v.title || v.yt;   // a missing title falls back to the id; pickSource then finds the row by id (3.22)
       lastName = '';
       try {
         const lm = await askExtract(s.label, v, title, tp.topic_ru || tp.topic, async md => {
@@ -668,6 +671,9 @@
         if (!navigator.onLine || /сеть|время|GitHub|нет ответа|не записалась|ответ не дождалась|страница:/.test(e.message)) {
           r.errors.push(v.yt + ': связь: ' + e.message); rep.x_more = true; await backToChat(); break;
         }
+        // 3.22: a video whose box cannot be found is skipped (no question was asked, the limit is not spent) and does
+        // not count toward "two failures in a row": 1.12 two such videos halted the extracts in every tab
+        if (/не удалось отметить/.test(e.message)) { fails[v.yt] = 3; GM_setValue('xFails2', JSON.stringify(fails)); r.errors.push(v.yt + ': выжимка: ' + e.message + ' — видео пропущено'); L(v.yt + ': пропущено — ' + e.message); await backToChat(); continue; }
         fails[v.yt] = (fails[v.yt] || 0) + 1; GM_setValue('xFails2', JSON.stringify(fails));
         L(v.yt + ': ' + e.message);
         try { const ms = document.querySelectorAll('chat-message'), m = ms[ms.length - 1];
@@ -714,6 +720,8 @@
     try {
       L('Начало (' + why + '), версия ' + VER + (LANES > 1 ? ', дорожка ' + (+(SUF || 0) + 1) + ' из ' + LANES : ''));
       const man = JSON.parse(await gh(MANIFEST));
+      // 3.22: Claude can lift a halt from the repository (manifest "halt_reset": any new word) without a new version
+      if (man.halt_reset && GM_getValue('haltReset', '') !== man.halt_reset) { GM_setValue('haltReset', man.halt_reset); GM_setValue('xHalt', ''); L('остановка выжимок снята из хранилища'); }
       const sig = JSON.parse(GM_getValue('sig', '{}'));
       for (const tp of man.topics) {
         const ids = JSON.parse(await gh(tp.notebooks)).notebooks;
