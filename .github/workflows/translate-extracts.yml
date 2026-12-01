@@ -14,8 +14,8 @@ on:
         description: "Тема"
         default: "applications.easy-income"
       chain:
-        description: "Первая модель цепочки (f38 — обычная; lite — проба Flash-Lite)"
-        default: "f38"
+        description: "Первая модель цепочки (lite — Flash-Lite, обычная с 1.12; f38 — Flash)"
+        default: "lite"
       ids:
         description: "Проба: номера видео через запятую"
         default: ""
@@ -33,7 +33,7 @@ concurrency:
 env:
   QLOG: ${{ github.workspace }}/trial/results/runlogs/translate-extracts-${{ github.run_number }}.txt
   TOPIC: ${{ inputs.topic || 'applications.easy-income' }}
-  CHAIN: ${{ inputs.chain || 'f38' }}
+  CHAIN: ${{ inputs.chain || 'lite' }}
   IDS: ${{ inputs.ids || '' }}
   TRIAL_OUT: ${{ inputs.trial_out || '' }}
 defaults:
